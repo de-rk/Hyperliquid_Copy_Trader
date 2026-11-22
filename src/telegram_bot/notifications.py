@@ -246,12 +246,19 @@ class NotificationService:
         open_positions: int,
         open_orders: int,
         target_wallet: str,
-        copy_status: str = ""
+        copy_status: str = "",
+        position_audit: str = "",
     ):
-        """Send hourly trading report"""
+        """Send hourly trading report.
+
+        ``position_audit`` is pre-rendered by the caller (it owns the exchange
+        models and the HTML escaping) and sits below the counters, so the
+        operator reads "what changed" first and "what drifted" second.
+        """
         
         pnl_emoji = "📈" if account_pnl_usd > 0 else "📉"
         status_line = f"🤖 <b>跟单状态：</b>{copy_status}\n" if copy_status else ""
+        audit_block = f"{position_audit}\n\n" if position_audit else ""
         
         message = f"""
 📊 <b>每小时跟单报告</b>
@@ -265,7 +272,7 @@ class NotificationService:
 📝 <b>挂单数：</b>{open_orders}
 ━━━━━━━━━━━━━━━━━━━━━━━━━
 
-🕐 <b>报告时间：</b>{_now_shanghai().strftime('%H:%M UTC+8')}
+{audit_block}🕐 <b>报告时间：</b>{_now_shanghai().strftime('%H:%M UTC+8')}
 """
         await self.send_message(message.strip())
     

@@ -3575,6 +3575,181 @@ async def poll_target_fund_flow():
             logger.error(f"Target fund-flow poll failed: {exc}")
 
 
+# A follower holding twice (or half) its equity share of a target position is
+# no longer "copying", it is running a different book. Two is wide enough to
+# absorb partial fills and price drift between reports.
+POSITION_DRIFT_TOLERANCE = 2.0
+
+# How many symbols to name per category before collapsing to a count.
+_POSITION_AUDIT_MAX_ROWS = 3
+
+
+def _book_snapshot(positions) -> dict[str, dict[str, Any]]:
+    """Normalize live ``Position`` objects and simulated dicts to one shape.
+
+    Both books are compared by notional, so the simulated path (which keeps no
+    mark price) uses the entry price — it is the same quantity it was sized
+    from, and a share comparison does not need mark-to-market precision.
+    """
+    book: dict[str, dict[str, Any]] = {}
+    if isinstance(positions, dict):
+        items = positions.items()
+        for symbol, data in items:
+            size = float(data.get("size", 0.0) or 0.0)
+            if size == 0:
+                continue
+            side = str(data.get("side") or ("LONG" if size > 0 else "SHORT")).upper()
+            price = float(data.get("entry_price", 0.0) or 0.0)
+            book[str(symbol)] = {"side": side, "notional": abs(size) * price}
+        return book
+    for pos in positions or []:
+        if abs(pos.size) == 0:
+            continue
+        book[pos.symbol] = {
+            "side": pos.side.value.upper(),
+            "notional": abs(pos.notional_value),
+        }
+    return book
+
+
+def compare_holdings(
+    target_positions,
+    follower_positions,
+    target_equity: Optional[float],
+    follower_equity: Optional[float],
+) -> dict[str, Any]:
+    """Diff the follower's book against the target's, per symbol.
+
+    The follower's *expected* share of any target position is its equity ratio:
+    a wallet holding 1% of the target's account should hold ~1% of each
+    position. Anything else means the copy engine did not keep up — the order
+    was skipped, capped by margin, or closed by hand — and the operator needs
+    to see it before the drift compounds.
+
+    Categories, in the order the report prints them (worst first):
+
+    * ``reverse`` — same symbol, opposite side. This is not a copy state at
+      all; it is a bet against the target.
+    * ``orphan`` — the follower still holds a symbol the target has closed.
+    * ``drift`` — same side, but the share is ``POSITION_DRIFT_TOLERANCE``
+      times off the equity ratio.
+    * ``missing`` — target holds it, the follower does not.
+
+    ``expected`` is the equity share (``None`` when either equity is unknown),
+    in which case drift cannot be judged and is reported empty.
+    """
+    target = _book_snapshot(target_positions)
+    follower = _book_snapshot(follower_positions)
+    expected = None
+    if target_equity and follower_equity and target_equity > 0:
+        expected = follower_equity / target_equity
+
+    audit: dict[str, Any] = {
+        "expected": expected,
+        "target_count": len(target),
+        "follower_count": len(follower),
+        "reverse": [],
+        "orphan": [],
+        "drift": [],
+        "missing": [],
+    }
+
+    for symbol, held in follower.items():
+        if symbol not in target:
+            audit["orphan"].append(
+                {"symbol": symbol, "side": held["side"], "notional": held["notional"]}
+            )
+
+    for symbol, want in target.items():
+        held = follower.get(symbol)
+        if held is None:
+            audit["missing"].append(
+                {"symbol": symbol, "side": want["side"], "notional": want["notional"]}
+            )
+            continue
+        if held["side"] != want["side"]:
+            audit["reverse"].append(
+                {
+                    "symbol": symbol,
+                    "target_side": want["side"],
+                    "side": held["side"],
+                    "target_notional": want["notional"],
+                    "notional": held["notional"],
+                }
+            )
+            continue
+        if expected and want["notional"] > 0:
+            share = held["notional"] / want["notional"]
+            multiple = share / expected
+            if (
+                multiple >= POSITION_DRIFT_TOLERANCE
+                or multiple <= 1.0 / POSITION_DRIFT_TOLERANCE
+            ):
+                audit["drift"].append(
+                    {
+                        "symbol": symbol,
+                        "side": want["side"],
+                        "target_notional": want["notional"],
+                        "notional": held["notional"],
+                        "share": share,
+                        "multiple": multiple,
+                    }
+                )
+
+    for key in ("reverse", "orphan", "drift", "missing"):
+        audit[key].sort(key=lambda row: row["notional"], reverse=True)
+    return audit
+
+
+def position_audit_text(audit: dict[str, Any]) -> str:
+    """Render :func:`compare_holdings` for the hourly Telegram report."""
+    expected = audit["expected"]
+    header = (
+        f"🔍 <b>持仓对照</b>｜目标 {audit['target_count']} 个"
+        f"｜本机 {audit['follower_count']} 个"
+    )
+    if expected:
+        header += f"｜净值比 1:{int(round(1 / expected))}"
+    lines = [header]
+
+    for row in audit["reverse"]:
+        lines.append(
+            f"🚨 反向：<b>{html.escape(row['symbol'])}</b> "
+            f"目标 {row['target_side']} ${row['target_notional']:,.0f}"
+            f"｜你 {row['side']} ${row['notional']:,.0f}"
+            "（与目标对赌，跟反了）"
+        )
+    for row in audit["orphan"]:
+        lines.append(
+            f"🧹 目标已平：<b>{html.escape(row['symbol'])}</b> "
+            f"你仍持有 {row['side']} ${row['notional']:,.0f}"
+        )
+    for row in audit["drift"][:_POSITION_AUDIT_MAX_ROWS]:
+        share_pct = row["share"] * 100
+        expected_pct = expected * 100
+        lines.append(
+            f"⚠️ 偏离：<b>{html.escape(row['symbol'])}</b> {row['side']} "
+            f"目标 ${row['target_notional']:,.0f}｜你 ${row['notional']:,.0f}"
+            f"（应占 {expected_pct:.4g}%，实占 {share_pct:.4g}%，"
+            f"×{row['multiple']:.2f}）"
+        )
+    drift_extra = len(audit["drift"]) - _POSITION_AUDIT_MAX_ROWS
+    if drift_extra > 0:
+        lines.append(f"   …另有 {drift_extra} 个仓位偏离")
+    for row in audit["missing"][:_POSITION_AUDIT_MAX_ROWS]:
+        lines.append(
+            f"ℹ️ 缺仓：<b>{html.escape(row['symbol'])}</b> "
+            f"{row['side']} ${row['notional']:,.0f}（目标有、你没有）"
+        )
+    missing_extra = len(audit["missing"]) - _POSITION_AUDIT_MAX_ROWS
+    if missing_extra > 0:
+        lines.append(f"   …另有 {missing_extra} 个目标仓位未持有")
+
+    if len(lines) == 1:
+        lines.append("✅ 持仓方向与比例都和目标一致")
+    return "\n".join(lines)
+
+
 async def send_hourly_reports():
     """Send hourly reports via Telegram"""
     while True:
@@ -3597,7 +3772,33 @@ async def send_hourly_reports():
                         continue
                     open_positions = len(state.positions)
                     open_orders = len(state.orders)
-                
+
+                # Target-vs-follower book diff. A failed equity read only
+                # disables the share comparison; direction and missing-symbol
+                # warnings still go out, and the report itself never dies.
+                position_audit = ""
+                try:
+                    target_equity = (
+                        await client.get_portfolio_account_value(settings.target_wallet)
+                        if client is not None and settings.target_wallet
+                        else None
+                    )
+                    follower_book = (
+                        simulated_positions
+                        if settings.simulated_trading
+                        else state.positions
+                    )
+                    position_audit = position_audit_text(
+                        compare_holdings(
+                            monitor.current_state.positions,
+                            follower_book,
+                            target_equity,
+                            account_balance,
+                        )
+                    )
+                except Exception as exc:
+                    logger.error(f"Position audit failed: {exc}")
+
                 await notifier.send_hourly_report(
                     trades_copied=trades_copied_count,
                     account_pnl_usd=account_pnl,
@@ -3606,6 +3807,7 @@ async def send_hourly_reports():
                     open_orders=open_orders,
                     target_wallet=settings.target_wallet,
                     copy_status=copying_status(),
+                    position_audit=position_audit,
                 )
         except Exception as e:
             logger.error(f"Error sending hourly report: {e}")
