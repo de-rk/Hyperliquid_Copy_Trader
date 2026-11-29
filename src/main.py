@@ -23,7 +23,7 @@ from utils.equity_flow import (
     ledger_lines,
     summarize_ledger_updates,
 )
-from hyperliquid.client import HyperliquidClient
+from hyperliquid.client import LEADERBOARD_MIN_ROI_BASE_USD, HyperliquidClient
 from hyperliquid.models import PositionSide, OrderSide
 from copy_engine import WalletMonitor, TradeExecutor
 from version import build_stamp
@@ -2684,11 +2684,48 @@ async def get_pnl() -> str:
 
 
 LEADERBOARD_EXPLORER_URL = "https://app.hyperliquid.xyz/explorer/address/{address}"
+# The exchange floors a wipeout at -100%; anything past +1000% means the
+# denominator (average equity in the window) was dust, not trading skill.
+LEADERBOARD_ROI_CAP_PCT = 1000.0
 
 
 def _is_wallet_address(value: str) -> bool:
     """True for a well-formed 0x address; the leaderboard dapp skips bad ones."""
     return bool(re.fullmatch(r"0x[a-f0-9]{40}", value or ""))
+
+
+def _format_roi_pct(roi: Optional[float]) -> str:
+    """Render a leaderboard ROI (already a percentage) without lying about it.
+
+    A +80,000% row is a wallet that started the window with a few dollars of
+    equity: the ratio is arithmetic on a near-zero denominator, not a return
+    anyone could copy. Past the cap the value is shown as a floor (">+1,000%")
+    instead of a fake precision that a human would read as a real result.
+    """
+    if roi is None:
+        return "暂无"
+    if roi >= LEADERBOARD_ROI_CAP_PCT:
+        return f">{LEADERBOARD_ROI_CAP_PCT:+,.0f}%"
+    if roi <= -100.0:
+        return "-100%"
+    return f"{roi:+,.2f}%"
+
+
+def _compact_usd(value: Optional[float]) -> str:
+    """Short dollar figure: $61.2M instead of $61,248,565."""
+    if value is None:
+        return "暂无"
+    for cutoff, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if abs(value) >= cutoff:
+            return f"${value / cutoff:,.2f}{suffix}"
+    return f"${value:,.0f}"
+
+
+def _signed_usd(value: Optional[float]) -> str:
+    """+$1,234.56 / -$1,234.56 — the sign belongs outside the currency mark."""
+    if value is None:
+        return "暂无"
+    return f"+${value:,.2f}" if value >= 0 else f"-${abs(value):,.2f}"
 
 
 async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str, int, list[tuple[int, str, str]]]:
@@ -2697,6 +2734,12 @@ async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str
     The third element carries ``(rank, label, address)`` for every row on the
     page so the bot can attach one "view account" button per row; rows without
     a usable address are simply absent from it.
+
+    ROI comes from the exchange as ``window pnl / average equity in the window``
+    (``client.get_leaderboard`` converts the fraction to a percentage). Because
+    the denominator is capital, a deposit can only enlarge it — deposits dilute
+    the ratio and can never manufacture a positive return, which is the
+    "实际收益" this board is meant to show.
     """
     labels = {"day": "24H", "week": "7D", "month": "30D"}
     sort_labels = {"pnl": "收益额", "roi": "收益率"}
@@ -2717,22 +2760,36 @@ async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str
         address = str(row.get("address", "")).lower()
         has_address = _is_wallet_address(address)
         name = str(row.get("name") or "").strip()
-        pnl = row.get("pnl")
-        roi = row.get("roi")
-        pnl_text = f"${pnl:+,.2f}" if pnl is not None else "暂无"
-        roi_text = f"{roi:+.2f}%" if roi is not None else "暂无"
-        lines.append(f"<b>{index}. {html.escape(name)}</b>" if name else f"<b>{index}.</b>")
-        if has_address:
-            lines.append(
-                f'   地址：<a href="{LEADERBOARD_EXPLORER_URL.format(address=address)}">'
-                f"{html.escape(address)}</a>"
-            )
-            entries.append((index, name, address))
+        link = (
+            f'<a href="{LEADERBOARD_EXPLORER_URL.format(address=address)}">{html.escape(address)}</a>'
+            if has_address
+            else None
+        )
+        if name:
+            lines.append(f"<b>{index}. {html.escape(name)}</b>")
+            lines.append(f"   地址：{link}" if link else "   地址：不可用")
+        elif link:
+            # Almost every Hyperliquid row has displayName: null, so the rank
+            # rides on the address line instead of leaving a bare "1." heading.
+            lines.append(f"<b>{index}.</b> {link}")
         else:
+            lines.append(f"<b>{index}.</b>")
             lines.append("   地址：不可用")
-        lines.append(f"   收益：{pnl_text}｜收益率：{roi_text}")
+        if has_address:
+            entries.append((index, name, address))
+        lines.append(
+            f"   收益：{_signed_usd(row.get('pnl'))}｜"
+            f"收益率：{_format_roi_pct(row.get('roi'))}｜"
+            f"当前净值：{_compact_usd(row.get('equity'))}"
+        )
+    if sort_by == "roi":
+        lines.append(
+            f"\n<i>收益率榜只统计周期平均权益 ≥ ${LEADERBOARD_MIN_ROI_BASE_USD:,.0f} 的账户，"
+            "剔除分母趋零（起始资金几美元）刷出来的五位数收益率。</i>"
+        )
     lines.append(
-        "\n<i>数据来自 Hyperliquid 公开排行榜，不代表跟随钱包收益。"
+        "\n<i>收益率 = 周期收益额 ÷ 该周期平均权益，入金只摊薄不虚增，即实际交易收益。"
+        "超过 +1000% 标为下限（起始权益接近 0 的账户）。"
         "点地址打开链上记录，点下方编号按钮查该地址的账户与最近成交。</i>"
     )
     return "\n".join(lines), total_pages, entries

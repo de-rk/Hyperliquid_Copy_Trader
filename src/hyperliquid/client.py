@@ -6,6 +6,13 @@ from typing import Optional, List, Dict, Any
 from loguru import logger
 from .models import Position, Order, UserState, PositionSide, OrderSide
 
+# Below this implied average equity, a leaderboard ROI is a denominator
+# artifact rather than a deployable return: the exchange's own definition is
+# window pnl / average equity, so an account that was funded with a few dollars
+# (or drained to a few dollars) prints five- and six-digit percentages.
+LEADERBOARD_MIN_ROI_BASE_USD = 10_000.0
+
+
 class HyperliquidClient:
     """
     Client for interacting with Hyperliquid REST API
@@ -33,6 +40,10 @@ class HyperliquidClient:
         self._portfolio_cache_ttl_seconds = 5.0
         # Spot pair ids ("@142") are opaque; labels are resolved once per process.
         self._spot_pair_labels: Optional[Dict[str, str]] = None
+        # The leaderboard is one ~38 MB dump shared by every window and page.
+        self._leaderboard_cache: Optional[tuple[float, Any]] = None
+        self._leaderboard_cache_ttl_seconds = 180.0
+        self._leaderboard_lock: Optional[asyncio.Lock] = None
         
         
     async def __aenter__(self):
@@ -464,27 +475,67 @@ class HyperliquidClient:
                 return [row for row in rows if isinstance(row, dict)]
         return []
 
+    async def _leaderboard_payload(self) -> Any:
+        """Return the leaderboard dump, reusing a recent copy.
+
+        One dump is ~38 MB and takes ~9 s. Without this cache every page turn
+        and every window switch paid that again, and on a slow link the 12 s
+        timeout turned the board into "暂无数据". Three minutes is well inside
+        the exchange's own refresh interval.
+        """
+        now = monotonic()
+        cached = getattr(self, "_leaderboard_cache", None)
+        if cached and now - cached[0] < self._leaderboard_cache_ttl_seconds:
+            return cached[1]
+
+        lock = getattr(self, "_leaderboard_lock", None)
+        if lock is None:
+            lock = self._leaderboard_lock = asyncio.Lock()
+        async with lock:
+            # Another request may have filled the cache while we waited.
+            cached = getattr(self, "_leaderboard_cache", None)
+            if cached and monotonic() - cached[0] < self._leaderboard_cache_ttl_seconds:
+                return cached[1]
+            try:
+                timeout = aiohttp.ClientTimeout(total=60)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(self.leaderboard_url) as response:
+                        response.raise_for_status()
+                        payload = await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+                logger.error(f"Failed to get Hyperliquid leaderboard: {e}")
+                # Keep serving the previous dump rather than blanking the board.
+                return cached[1] if cached else None
+            self._leaderboard_cache = (monotonic(), payload)
+            return payload
+
     async def get_leaderboard(
         self,
         window: str,
         sort_by: str = "pnl",
         limit: int = 10,
     ) -> List[Dict[str, Any]]:
-        """Fetch and normalize the public Hyperliquid leaderboard."""
+        """Fetch and normalize the public Hyperliquid leaderboard.
+
+        The stats endpoint is a single ~38 MB dump of every wallet with all
+        windows inside it; ``timeWindow``/``sortBy`` are ignored server-side, so
+        filtering and sorting happen here. A dump takes ~9 s to download, and
+        paging through the board would re-download all of it per page, so the
+        raw payload is cached in-process for ``_leaderboard_cache_ttl_seconds``.
+
+        Returned ``roi`` is a **percentage** (the exchange sends a fraction:
+        ``0.0446`` means ``+4.46%``). It is the exchange's own capital-based
+        return, ``window pnl / average equity in that window``: a deposit only
+        enlarges the denominator, so it dilutes the ratio instead of inflating
+        it. That is the number we surface; see ``README`` for the definition.
+        """
         if window not in {"day", "week", "month"}:
             raise ValueError(f"Unsupported leaderboard window: {window}")
         if sort_by not in {"pnl", "roi"}:
             raise ValueError(f"Unsupported leaderboard sort: {sort_by}")
 
-        params = {"timeWindow": window, "sortBy": sort_by}
-        try:
-            timeout = aiohttp.ClientTimeout(total=12)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(self.leaderboard_url, params=params) as response:
-                    response.raise_for_status()
-                    payload = await response.json()
-        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            logger.error(f"Failed to get Hyperliquid leaderboard: {e}")
+        payload = await self._leaderboard_payload()
+        if payload is None:
             return []
 
         def window_values(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -513,13 +564,30 @@ class HyperliquidClient:
             display_name = row.get("displayName") or row.get("name") or ""
             if pnl is None and roi is None:
                 continue
+            # The exchange reports pnl over the window's *average* equity, so the
+            # implied base is recoverable. A $2 base that made $5,000 ranks as
+            # +250,000%: arithmetic on a denominator that got there through
+            # deposits and withdrawals, not a return anyone could copy.
+            roi_base = pnl / roi if (pnl is not None and roi) else None
             normalized.append({
                 "rank": int(row.get("rank", index)),
                 "address": str(address),
                 "name": str(display_name),
                 "pnl": pnl,
-                "roi": roi,
+                # Fraction -> percentage. Formatting this straight into
+                # "{:+.2f}%" printed +4.46% as +0.04% for every single row.
+                "roi": roi * 100 if roi is not None else None,
+                "roi_base": roi_base,
+                "equity": self._as_float(row.get("accountValue")),
             })
+
+        if sort_by == "roi":
+            # Sorting by a ratio surfaces dust-sized bases; they are dropped so
+            # the top of the board is capital someone actually deployed.
+            normalized = [
+                row for row in normalized
+                if row["roi_base"] is not None and row["roi_base"] >= LEADERBOARD_MIN_ROI_BASE_USD
+            ]
 
         key = "roi" if sort_by == "roi" else "pnl"
         normalized.sort(key=lambda row: row[key] if row[key] is not None else float("-inf"), reverse=True)
