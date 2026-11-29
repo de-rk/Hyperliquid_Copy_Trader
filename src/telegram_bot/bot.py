@@ -328,11 +328,17 @@ class TelegramBot:
             await update.message.reply_text(f"❌ 停止失败：{e}")
 
     @staticmethod
+    def _short_address(address: str) -> str:
+        """Shorten a 42-char address for button text."""
+        return f"{address[:6]}…{address[-4:]}" if len(address) > 12 else address
+
+    @staticmethod
     def _leaderboard_keyboard(
         window: Optional[str] = None,
         sort_by: Optional[str] = None,
         page: int = 0,
         total_pages: int = 0,
+        entries: Optional[list] = None,
     ) -> InlineKeyboardMarkup:
         keyboard = [
             [
@@ -348,6 +354,13 @@ class TelegramBot:
                 InlineKeyboardButton("30D 收益率", callback_data="leaderboard:month:roi:0"),
             ],
         ]
+        # One button per ranked row: tapping it opens that address's account and
+        # fills. Rows are filtered upstream to those carrying a real address.
+        for rank, label, address in entries or []:
+            text = f"{rank}. {label}" if label else f"{rank}. {TelegramBot._short_address(address)}"
+            keyboard.append([
+                InlineKeyboardButton(text[:28], callback_data=f"leaderboard:view:{address}")
+            ])
         if window and sort_by and total_pages > 1:
             navigation = []
             if page > 0:
@@ -381,6 +394,30 @@ class TelegramBot:
         if query.data == "leaderboard:noop":
             return
 
+        if query.data and query.data.startswith("leaderboard:view:"):
+            address = query.data[len("leaderboard:view:"):].strip().lower()
+            # The query was already answered above, so a second answer would be
+            # ignored; report failures inside the chat instead.
+            if not re.fullmatch(r"0x[a-f0-9]{40}", address):
+                await query.message.reply_text("❌ 地址无效")
+                return
+            if not self.get_wallet_callback:
+                await query.message.reply_text("账户查询尚未配置")
+                return
+            # Answer as a new message so the leaderboard (with its page state)
+            # stays usable behind it.
+            placeholder = await query.message.reply_text(
+                f"🔎 正在读取 <code>{address}</code> 的账户与成交...",
+                parse_mode="HTML",
+            )
+            try:
+                result = await self.get_wallet_callback(address, 10)
+                await placeholder.edit_text(result, parse_mode="HTML")
+            except Exception as e:
+                logger.error(f"Error getting wallet report: {e}")
+                await placeholder.edit_text(f"❌ 查询失败：{e}")
+            return
+
         if query.data and query.data.startswith("leaderboard:"):
             parts = query.data.split(":")
             if len(parts) != 4 or parts[1] not in {"day", "week", "month"} or parts[2] not in {"pnl", "roi"}:
@@ -402,10 +439,10 @@ class TelegramBot:
                     "🏆 <b>Hyperliquid 收益排行榜</b>\n\n正在读取公开数据...",
                     parse_mode="HTML",
                 )
-                result, total_pages = await self.get_leaderboard_callback(parts[1], parts[2], page)
+                result, total_pages, entries = await self.get_leaderboard_callback(parts[1], parts[2], page)
                 await query.edit_message_text(
                     result,
-                    reply_markup=self._leaderboard_keyboard(parts[1], parts[2], page, total_pages),
+                    reply_markup=self._leaderboard_keyboard(parts[1], parts[2], page, total_pages, entries),
                     parse_mode="HTML",
                 )
             except Exception as e:

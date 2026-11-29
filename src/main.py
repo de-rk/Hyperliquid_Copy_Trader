@@ -2683,15 +2683,28 @@ async def get_pnl() -> str:
     """.strip()
 
 
-async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str, int]:
-    """Format up to 200 public leaderboard rows in Telegram-sized pages."""
+LEADERBOARD_EXPLORER_URL = "https://app.hyperliquid.xyz/explorer/address/{address}"
+
+
+def _is_wallet_address(value: str) -> bool:
+    """True for a well-formed 0x address; the leaderboard dapp skips bad ones."""
+    return bool(re.fullmatch(r"0x[a-f0-9]{40}", value or ""))
+
+
+async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str, int, list[tuple[int, str, str]]]:
+    """Format up to 200 public leaderboard rows in Telegram-sized pages.
+
+    The third element carries ``(rank, label, address)`` for every row on the
+    page so the bot can attach one "view account" button per row; rows without
+    a usable address are simply absent from it.
+    """
     labels = {"day": "24H", "week": "7D", "month": "30D"}
     sort_labels = {"pnl": "收益额", "roi": "收益率"}
     page_size = 10
     rows = await client.get_leaderboard(window, sort_by, limit=200) if client else []
     title = f"🏆 <b>Hyperliquid 收益排行榜</b>\n周期：{labels[window]}｜排序：{sort_labels[sort_by]}"
     if not rows:
-        return title + "\n\n暂无数据。公开排行榜接口暂不可用或未返回该周期数据。", 0
+        return title + "\n\n暂无数据。公开排行榜接口暂不可用或未返回该周期数据。", 0, []
 
     total_pages = (len(rows) + page_size - 1) // page_size
     page = min(max(page, 0), total_pages - 1)
@@ -2699,19 +2712,30 @@ async def get_leaderboard(window: str, sort_by: str, page: int = 0) -> tuple[str
     page_rows = rows[start:start + page_size]
 
     lines = [f"{title}\n第 {page + 1}/{total_pages} 页｜前 {len(rows)} 名", ""]
+    entries: list[tuple[int, str, str]] = []
     for index, row in enumerate(page_rows, start + 1):
-        address = str(row.get("address", ""))
-        name = row.get("name") or address or "未知地址"
+        address = str(row.get("address", "")).lower()
+        has_address = _is_wallet_address(address)
+        name = str(row.get("name") or "").strip()
         pnl = row.get("pnl")
         roi = row.get("roi")
         pnl_text = f"${pnl:+,.2f}" if pnl is not None else "暂无"
         roi_text = f"{roi:+.2f}%" if roi is not None else "暂无"
-        lines.append(f"<b>{index}. {html.escape(str(name))}</b>")
-        if row.get("name") and address:
-            lines.append(f"   地址：<code>{html.escape(address)}</code>")
+        lines.append(f"<b>{index}. {html.escape(name)}</b>" if name else f"<b>{index}.</b>")
+        if has_address:
+            lines.append(
+                f'   地址：<a href="{LEADERBOARD_EXPLORER_URL.format(address=address)}">'
+                f"{html.escape(address)}</a>"
+            )
+            entries.append((index, name, address))
+        else:
+            lines.append("   地址：不可用")
         lines.append(f"   收益：{pnl_text}｜收益率：{roi_text}")
-    lines.append("\n<i>数据来自 Hyperliquid 公开排行榜，不代表跟随钱包收益。</i>")
-    return "\n".join(lines), total_pages
+    lines.append(
+        "\n<i>数据来自 Hyperliquid 公开排行榜，不代表跟随钱包收益。"
+        "点地址打开链上记录，点下方编号按钮查该地址的账户与最近成交。</i>"
+    )
+    return "\n".join(lines), total_pages, entries
 
 
 async def get_wallet_report(address: str, fill_limit: int = 30) -> str:
