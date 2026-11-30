@@ -354,12 +354,16 @@ class TelegramBot:
                 InlineKeyboardButton("30D 收益率", callback_data="leaderboard:month:roi:0"),
             ],
         ]
-        # One button per ranked row: tapping it opens that address's account and
-        # fills. Rows are filtered upstream to those carrying a real address.
-        for rank, label, address in entries or []:
-            text = f"{rank}. {label}" if label else f"{rank}. {TelegramBot._short_address(address)}"
+        # One button per ranked row. The button IS the row: rank, identity and
+        # the numbers live in the same tappable object, so there is no list to
+        # cross-reference against a separate keyboard underneath it.
+        for rank, label, address, summary in entries or []:
+            who = label or TelegramBot._short_address(address)
+            text = f"{rank}. {who}"
+            if summary:
+                text = f"{text} {summary}"
             keyboard.append([
-                InlineKeyboardButton(text[:28], callback_data=f"leaderboard:view:{address}")
+                InlineKeyboardButton(text[:64], callback_data=f"leaderboard:view:{address}")
             ])
         if window and sort_by and total_pages > 1:
             navigation = []

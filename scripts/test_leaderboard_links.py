@@ -1,16 +1,16 @@
-"""Checks that leaderboard addresses are openable and its ROI is honest.
+"""Checks the leaderboard as one object: a ranked button carrying its numbers.
 
-The leaderboard used to print the address as plain <code> text, so the only way
-to see what a ranked wallet traded was to copy 42 hex chars into /wallet. Two
-things are pinned here: the address is an explorer link, and every row carries a
-button that renders that address's account + fills without destroying the
-leaderboard message (the page state has to survive).
+The board used to be two lists — 20 lines of address text, then a keyboard of
+bare addresses underneath — so reading a row and acting on it meant matching two
+representations by rank. Now the button *is* the row: ``1. 0xabda…2311
++614%·+$61.8K``. This suite pins that shape, the ROI units, the dust filter and
+the dump cache.
 
-ROI is pinned too, because it was silently divided by 100: the stats endpoint
-sends a fraction (0.0446) and it was formatted as if it were already a
-percentage, so a +4.46% week printed as +0.04%. The deposit question is settled
-by the exchange's own definition — pnl / average equity in the window — which a
-deposit can only dilute, never inflate.
+ROI is pinned because it was silently divided by 100: the stats endpoint sends a
+fraction (0.0446) and it was formatted as if it were already a percentage, so a
++4.46% week printed as +0.04%. The deposit question is settled by the exchange's
+own definition — pnl / average equity in the window — which a deposit can only
+dilute, never inflate.
 
 Run:  .venv/bin/python scripts/test_leaderboard_links.py
 """
@@ -52,46 +52,74 @@ class StubClient:
 
 
 def rows(*items):
-    return [{"address": address, "name": name, "pnl": pnl, "roi": roi} for address, name, pnl, roi in items]
+    return [
+        {"address": address, "name": name, "pnl": pnl, "roi": roi, "equity": equity}
+        for address, name, pnl, roi, equity in items
+    ]
 
 
-async def board(rows_in, page=0):
+async def board(rows_in, page=0, sort_by="pnl"):
     original = main.client
     main.client = StubClient(rows_in)
     try:
-        return await main.get_leaderboard("week", "pnl", page)
+        return await main.get_leaderboard("week", sort_by, page)
     finally:
         main.client = original
 
 
-async def test_returns_page_entries():
-    text, pages, entries = await board(rows((A1, "whale", 1000.0, 12.5), (A2, "", 500.0, 8.0)))
+def labels(keyboard):
+    return [button.text for row in keyboard.inline_keyboard for button in row]
+
+
+async def test_one_entry_per_row():
+    text, pages, entries = await board(rows((A1, "whale", 1000.0, 12.5, 8000.0), (A2, "", 500.0, 8.0, 6000.0)))
     check("返回三元素契约", pages == 1 and len(entries) == 2, f"{pages} {entries}")
-    check("条目带排名与地址", entries[0] == (1, "whale", A1) and entries[1][2] == A2, str(entries))
+    check("条目带排名与地址", entries[0][0] == 1 and entries[0][1] == "whale" and entries[0][2] == A1, str(entries))
     check("无名字的条目标签为空", entries[1][1] == "", str(entries))
 
 
-async def test_address_is_explorer_link():
-    text, _, _ = await board(rows((A1, "whale", 1000.0, 12.5)))
-    href = f'<a href="https://app.hyperliquid.xyz/explorer/address/{A1}">{A1}</a>'
-    check("地址渲染为链上记录链接", href in text, text)
-    check("不再用 code 包裹地址", f"<code>{A1}</code>" not in text, text)
+async def test_body_is_just_a_header():
+    """No second copy of the list: the rows live in the buttons only."""
+    text, _, _ = await board(rows((A1, "", 1234.5, 2.5, 50000.0)))
+    check("正文不重复地址", A1 not in text, text)
+    check("正文不重复收益数字", "1,234.50" not in text, text)
+    check("正文保留周期与页码", "周期：7D" in text and "第 1/1 页" in text, text)
+    check("正文说明按钮含义", "点下方编号" in text, text)
+
+
+async def test_button_carries_rank_identity_and_numbers():
+    rows_in = rows((A1, "", 61_840.60, 614.34, 76_850.0), (A2, "hungry cat", 89_019.72, 259.39, 123_340.0))
+    _, pages, entries = await board(rows_in, sort_by="roi")
+    keyboard = TelegramBot._leaderboard_keyboard("week", "roi", 0, pages, entries)
+    view = [b for row in keyboard.inline_keyboard for b in row if b.callback_data.startswith("leaderboard:view:")]
+    texts = [t for t in labels(keyboard) if "…" in t or "hungry" in t]
+    check("无名行用短地址", texts[0] == "1. 0x62f8…e7ac +614%·+$61.8K", texts[0])
+    check("有名字行显示名字", texts[1] == "2. hungry cat +259%·+$89.0K", texts[1])
+    check("按钮仍回传完整地址", view[0].callback_data == f"leaderboard:view:{A1}", view[0].callback_data)
+    check("按钮文字不超过单列宽度", max(len(t) for t in texts) <= 34, str(max(len(t) for t in texts)))
+
+
+async def test_sort_key_comes_first():
+    rows_in = rows((A1, "", 61_840.60, 614.34, 76_850.0))
+    _, pages, entries = await board(rows_in, sort_by="pnl")
+    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, pages, entries)
+    text = [t for t in labels(keyboard) if t.startswith("1.")][0]
+    check("按收益额排序时收益额在前", text == "1. 0x62f8…e7ac +$61.8K·+614%", text)
 
 
 async def test_address_is_lowercased():
-    text, _, entries = await board(rows((A1.upper().replace("0X", "0x"), "whale", 1.0, 1.0)))
-    check("地址统一小写", entries[0][2] == A1 and A1 in text, str(entries))
+    text, _, entries = await board(rows((A1.upper().replace("0X", "0x"), "whale", 1.0, 1.0, 1.0)))
+    check("地址统一小写", entries[0][2] == A1, str(entries))
 
 
-async def test_bad_address_is_not_linkable():
-    text, _, entries = await board(rows((BAD, "ghost", 1000.0, 1.0)))
-    check("无效地址不生成链接", "explorer/address" not in text, text)
-    check("无效地址标注不可用", "地址：不可用" in text, text)
-    check("无效地址不进按钮列表", entries == [], str(entries))
+async def test_bad_address_is_reported_not_dropped():
+    text, _, entries = await board(rows((BAD, "ghost", 1000.0, 1.0, 1.0)))
+    check("无地址行被点名", "以下排名没给出可用地址" in text and "1. ghost" in text, text)
+    check("无地址行不进按钮列表", entries == [], str(entries))
 
 
 async def test_page_offset_keeps_rank():
-    many = rows(*[(f"0x{index:040x}", f"w{index}", 1000.0 - index, 1.0) for index in range(1, 26)])
+    many = rows(*[(f"0x{index:040x}", f"w{index}", 1000.0 - index, 1.0, 1.0) for index in range(1, 26)])
     text, pages, entries = await board(many, page=1)
     check("第二页共三页", pages == 3, str(pages))
     check("排名接续上一页", entries[0][0] == 11 and len(entries) == 10, str(entries[:2]))
@@ -104,38 +132,25 @@ async def test_empty_board():
     check("空数据有提示", "暂无数据" in text, text)
 
 
-async def test_name_is_escaped():
-    text, _, _ = await board(rows((A1, "<b>hack", 1.0, 1.0)))
-    check("名字转义", "&lt;b&gt;hack" in text and "<b>hack" not in text, text)
+async def test_button_text_is_plain_not_html():
+    """Button labels never parse HTML, so a name with angle brackets is safe."""
+    _, pages, entries = await board(rows((A1, "<b>hack", 1.0, 1.0, 1.0)))
+    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, pages, entries)
+    text = [t for t in labels(keyboard) if t.startswith("1.")][0]
+    check("名字原样进按钮", text.startswith("1. <b>hack "), text)
 
 
-async def test_unnamed_row_keeps_rank_and_link():
-    """Hyperliquid sends displayName: null for almost every wallet."""
-    text, _, _ = await board(rows((A1, "", 1234.5, 2.5)))
-    check("无名字时排名与链接同一行", f'<b>1.</b> <a href="https://app.hyperliquid.xyz/explorer/address/{A1}">' in text, text)
-    check("不留空标题行", "<b>1.</b> <a" in text and "地址：<a" not in text, text)
-
-
-async def test_pnl_sign_sits_outside_currency():
-    text, _, _ = await board(rows((A1, "w", -1234.5, -2.5)))
-    check("负收益写成 -$", "收益：-$1,234.50" in text, text)
-    text2, _, _ = await board(rows((A1, "w", 1234.5, 2.5)))
-    check("正收益写成 +$", "收益：+$1,234.50" in text2, text2)
-
-
-def test_keyboard_has_one_button_per_row():
-    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, 3, [(1, "whale", A1), (2, "", A2)])
+def test_keyboard_layout():
+    entries = [(1, "whale", A1, "+10%·+$1.0K"), (2, "", A2, "+5%·+$0.5K")]
+    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, 3, entries)
     rows_data = keyboard.inline_keyboard
-    view = [button for row in rows_data for button in row if button.callback_data.startswith("leaderboard:view:")]
-    check("每行一个查看按钮", len(view) == 2, str([b.callback_data for b in view]))
-    check("按钮回传地址", view[0].callback_data == f"leaderboard:view:{A1}", view[0].callback_data)
-    check("按钮文本带排名和名字", view[0].text == "1. whale", view[0].text)
-    check("无名字时用短地址", view[1].text == f"2. {A2[:6]}…{A2[-4:]}", view[1].text)
-    check("看板选项未被挤掉", rows_data[0][0].callback_data == "leaderboard:day:pnl:0", str(rows_data[0]))
+    check("三个周期选择行", len(rows_data) >= 3 and rows_data[0][0].callback_data == "leaderboard:day:pnl:0", str(rows_data[0]))
+    check("每名一行按钮", len([b for row in rows_data for b in row if b.callback_data.startswith("leaderboard:view:")]) == 2, "")
+    check("分页行在最后", rows_data[-1][0].text == "第 1/3 页", str(rows_data[-1]))
 
 
 def test_callback_data_fits_telegram_limit():
-    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, 3, [(1, "whale", A1)])
+    keyboard = TelegramBot._leaderboard_keyboard("week", "pnl", 0, 3, [(1, "whale", A1, "+1%·+$1K")])
     lengths = [len(button.callback_data.encode()) for row in keyboard.inline_keyboard for button in row]
     check("callback_data 不超 64 字节", max(lengths) <= 64, str(max(lengths)))
 
@@ -178,32 +193,18 @@ async def test_roi_is_percentage_not_fraction():
     check("净值一并返回", abs(rows_out[0]["equity"] - 61_248_565.26) < 0.01, str(rows_out[0]["equity"]))
 
 
-async def test_roi_display_uses_percent():
-    original = main.client
-    main.client = StubClient([
-        {"address": A1, "name": "whale", "pnl": 2_924_335.10, "roi": 4.46022258, "equity": 61_248_565.26},
-    ])
-    try:
-        text, _, _ = await main.get_leaderboard("week", "pnl", 0)
-    finally:
-        main.client = original
-    check("收益率显示 +4.46%", "收益率：+4.46%" in text, text)
-    check("不会显示 +0.04% 这种错位", "+0.04%" not in text, text)
-    check("显示紧凑净值", "净值：$61.25M" in text, text)
-
-
-async def test_roi_extremes_are_marked_not_faked():
-    check("大额收益标为下限", main._format_roi_pct(5327.3) == ">+1,000%", main._format_roi_pct(5327.3))
-    check("正好 1000% 标为下限", main._format_roi_pct(1000.0) == ">+1,000%", main._format_roi_pct(1000.0))
-    check("999% 照常显示", main._format_roi_pct(999.9) == "+999.90%", main._format_roi_pct(999.9))
-    check("爆仓封顶 -100%", main._format_roi_pct(-100.0) == "-100%", main._format_roi_pct(-100.0))
-    check("缺数据不编造", main._format_roi_pct(None) == "暂无", main._format_roi_pct(None))
-    check("负收益率保留两位", main._format_roi_pct(-15.204) == "-15.20%", main._format_roi_pct(-15.204))
+async def test_roi_button_formats():
+    check("三位数收益率不带小数", main._button_roi_pct(614.34) == "+614%", main._button_roi_pct(614.34))
+    check("两位数保留一位", main._button_roi_pct(12.537) == "+12.5%", main._button_roi_pct(12.537))
+    check("个位数保留两位", main._button_roi_pct(4.4602) == "+4.46%", main._button_roi_pct(4.4602))
+    check("超过上限标下限", main._button_roi_pct(5327.3) == ">+1000%", main._button_roi_pct(5327.3))
+    check("爆仓封顶 -100%", main._button_roi_pct(-100.0) == "-100%", main._button_roi_pct(-100.0))
+    check("缺数据不编造", main._button_roi_pct(None) == "—", main._button_roi_pct(None))
 
 
 async def test_deposit_cannot_manufacture_return():
     """A deposit enlarges the denominator, so the same pnl yields a smaller ROI."""
-    before = await normalize([dump(10_000.0, 0.50, 20_000.0)])       # +50%: pnl on a 20k base
+    before = await normalize([dump(10_000.0, 0.50, 20_000.0)])       # +50% on a 20k base
     after = await normalize([dump(10_000.0, 0.02, 500_000.0)])       # same pnl, 480k deposited
     check("入金后同样的收益额收益率被摊薄", after[0]["roi"] < before[0]["roi"], f'{before[0]["roi"]} -> {after[0]["roi"]}')
 
@@ -253,28 +254,22 @@ async def test_dump_is_cached_between_pages():
     check("三页共享一次下载", len(hits) == 1, f"{len(hits)} 次")
     check("缓存里仍是同一份数据", abs(week[0]["roi"] - 1.0) < 1e-9, str(week))
 
-    stale = HyperliquidClient(leaderboard_url=f"http://127.0.0.1:{port}/leaderboard")
-    stale._leaderboard_cache = (0.0, {"leaderboardRows": [dump(9.0, 0.02, 100.0)]})
-    stale._leaderboard_cache_ttl_seconds = 0.0
-    check("TTL 过期后会重新取", stale._leaderboard_cache_ttl_seconds == 0.0, "ttl")
-
 
 async def main_():
-    await test_returns_page_entries()
-    await test_address_is_explorer_link()
+    await test_one_entry_per_row()
+    await test_body_is_just_a_header()
+    await test_button_carries_rank_identity_and_numbers()
+    await test_sort_key_comes_first()
     await test_address_is_lowercased()
-    await test_bad_address_is_not_linkable()
+    await test_bad_address_is_reported_not_dropped()
     await test_page_offset_keeps_rank()
     await test_empty_board()
-    await test_name_is_escaped()
-    await test_unnamed_row_keeps_rank_and_link()
-    await test_pnl_sign_sits_outside_currency()
-    test_keyboard_has_one_button_per_row()
+    await test_button_text_is_plain_not_html()
+    test_keyboard_layout()
     test_callback_data_fits_telegram_limit()
     test_keyboard_without_entries()
     await test_roi_is_percentage_not_fraction()
-    await test_roi_display_uses_percent()
-    await test_roi_extremes_are_marked_not_faked()
+    await test_roi_button_formats()
     await test_deposit_cannot_manufacture_return()
     await test_dust_base_is_kept_out_of_roi_ranking()
     await test_roi_rows_have_a_real_base()
