@@ -144,10 +144,23 @@ class CopyRulesConfig(BaseModel):
     blocked_assets: list[str] = []  # Assets to NOT copy (e.g., ["BTC", "ETH"])
 
 class RiskManagementConfig(BaseModel):
-    max_concurrent_positions: int = 10
-    max_daily_loss_usd: float = 500.0
-    enable_custom_stops: bool = False
-    stop_loss_pct: float = 5.0
+    """Follower-side rules that act on the position book, not on the target.
+
+    Only what is actually wired lives here: the old ``max_concurrent_positions``
+    / ``max_daily_loss_usd`` / ``enable_custom_stops`` / ``stop_loss_pct`` fields
+    were never read by any code path and were removed rather than left looking
+    like protection that did not exist.
+    """
+
+    # Close a single position once its unrealized profit reaches
+    # ``position_take_profit_equity_pct`` percent of the wallet's total equity.
+    # 0 disables the rule; /risk toggles it at runtime without a restart.
+    position_take_profit_enabled: bool = False
+    position_take_profit_equity_pct: float = 3.0
+    position_take_profit_poll_seconds: int = 30
+    # After a failed close, wait this long before retrying the same symbol so a
+    # rejecting venue does not get hammered once per poll.
+    position_take_profit_retry_seconds: int = 300
 
 
 class TargetEquityFlowConfig(BaseModel):
@@ -313,6 +326,21 @@ class Settings(BaseModel):
         )
         flow.cooldown_seconds = _non_negative_int(
             'TARGET_EQUITY_FLOW_COOLDOWN_SECONDS', flow.cooldown_seconds
+        )
+
+        # Per-position take profit: bank a winner at N% of wallet equity.
+        risk = settings.risk_management
+        risk.position_take_profit_enabled = os.getenv(
+            'POSITION_TAKE_PROFIT_ENABLED', 'false'
+        ).strip().lower() in ('true', '1', 'yes', 'on')
+        risk.position_take_profit_equity_pct = _non_negative_float(
+            'POSITION_TAKE_PROFIT_EQUITY_PCT', risk.position_take_profit_equity_pct
+        )
+        risk.position_take_profit_poll_seconds = max(10, _non_negative_int(
+            'POSITION_TAKE_PROFIT_POLL_SECONDS', risk.position_take_profit_poll_seconds
+        ))
+        risk.position_take_profit_retry_seconds = _non_negative_int(
+            'POSITION_TAKE_PROFIT_RETRY_SECONDS', risk.position_take_profit_retry_seconds
         )
 
         # Blocked assets

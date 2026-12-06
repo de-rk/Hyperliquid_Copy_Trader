@@ -247,6 +247,30 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "风控与额度",
         "币种黑名单，英文逗号分隔，例如 BTC,ETH,SOL。",
     ),
+    EnvVar(
+        "POSITION_TAKE_PROFIT_ENABLED",
+        "false",
+        "风控与额度",
+        "单仓止盈开关：某个持仓的浮盈达到钱包净值的指定百分比就自动平掉它。",
+    ),
+    EnvVar(
+        "POSITION_TAKE_PROFIT_EQUITY_PCT",
+        "3",
+        "风控与额度",
+        "单仓止盈阈值：该仓未实现盈亏达到钱包总净值的百分之几时平仓（默认 3，即 3%）。",
+    ),
+    EnvVar(
+        "POSITION_TAKE_PROFIT_POLL_SECONDS",
+        "30",
+        "风控与额度",
+        "单仓止盈检查间隔（秒），最小 10。",
+    ),
+    EnvVar(
+        "POSITION_TAKE_PROFIT_RETRY_SECONDS",
+        "300",
+        "风控与额度",
+        "某仓平仓失败后，同一币种在该秒数内不重试，避免反复撞交易所报错。",
+    ),
     # ------------------------------------------------- TARGET FUND FLOW
     EnvVar(
         "TARGET_EQUITY_FLOW_ENABLED",

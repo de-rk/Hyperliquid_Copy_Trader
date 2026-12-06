@@ -26,6 +26,7 @@ from utils.equity_flow import (
 from hyperliquid.client import LEADERBOARD_MIN_ROI_BASE_USD, HyperliquidClient
 from hyperliquid.models import PositionSide, OrderSide
 from copy_engine import WalletMonitor, TradeExecutor
+from copy_engine.take_profit import select_take_profit, take_profit_threshold
 from version import build_stamp
 
 # Setup logging
@@ -3628,6 +3629,184 @@ async def check_target_fund_flow_once() -> None:
     target_flow_reported_flows.append((time.time(), flow.net_flow))
 
 
+# --------------------------------------------------------------- 单仓止盈
+# A per-symbol timestamp: after an attempt (success or failure) the same symbol
+# is left alone for the retry window, so a venue that keeps rejecting cannot be
+# hammered once per poll.
+_take_profit_retry_at: dict[str, float] = {}
+
+
+async def _follower_book_with_pnl() -> list[dict[str, Any]]:
+    """The follower's own positions, each with a usable unrealized PnL.
+
+    Live reads the exchange. Simulated positions keep no mark price, so the
+    same ``_close_reference_price`` used by /close supplies it and the PnL is
+    computed from the entry — otherwise the rule would be dead in the mode
+    people test it in.
+    """
+    if settings.simulated_trading:
+        book: list[dict[str, Any]] = []
+        for symbol, data in list(simulated_positions.items()):
+            size = float(data.get("size", 0.0) or 0.0)
+            if abs(size) <= 1e-9:
+                continue
+            entry = float(data.get("entry_price", 0.0) or 0.0)
+            price = await _close_reference_price(symbol, entry)
+            book.append({
+                "symbol": symbol,
+                "side": "LONG" if size > 0 else "SHORT",
+                "size": abs(size),
+                "unrealized_pnl": (price - entry) * size,
+            })
+        return book
+
+    state = await _get_follower_state()
+    if state is None:
+        return []
+    return [
+        {
+            "symbol": position.symbol,
+            "side": position.side.value.upper(),
+            "size": abs(float(position.size)),
+            "unrealized_pnl": float(position.unrealized_pnl or 0.0),
+        }
+        for position in state.positions
+        if abs(float(position.size)) > 0
+    ]
+
+
+async def check_position_take_profit_once() -> Optional[str]:
+    """Close every position whose profit reached the configured share of equity.
+
+    Returns the Telegram text when something was closed, else ``None``. Reads
+    the *follower's* book only: the target's profit is not the follower's money.
+    """
+    cfg = settings.risk_management
+    if not cfg.position_take_profit_enabled or cfg.position_take_profit_equity_pct <= 0:
+        return None
+    if not client or not executor:
+        return None
+    if is_stopped:
+        # /stop deliberately keeps positions; a rule that closes them anyway
+        # would fight the operator.
+        return None
+    if unfunded_block_text():
+        return None
+
+    equity = await get_follower_balance()
+    book = await _follower_book_with_pnl()
+    hits = select_take_profit(book, equity, cfg.position_take_profit_equity_pct)
+    if not hits:
+        return None
+
+    now = time.time()
+    due = [hit for hit in hits if now >= _take_profit_retry_at.get(hit.symbol, 0.0)]
+    if not due:
+        return None
+
+    threshold = take_profit_threshold(equity, cfg.position_take_profit_equity_pct)
+    headers: list[str] = []
+    for hit in due:
+        logger.info(
+            f"🎯 Take profit: {hit.symbol} {hit.side} upnl ${hit.unrealized_pnl:,.2f} "
+            f">= ${hit.threshold_usd:,.2f} "
+            f"({cfg.position_take_profit_equity_pct:g}% of ${equity:,.2f}), closing"
+        )
+        try:
+            receipt = await handle_close([hit.symbol], confirm=True)
+        except Exception as exc:
+            logger.exception(f"Take-profit close failed for {hit.symbol}: {exc}")
+            receipt = f"❌ {html.escape(hit.symbol)} 平仓异常：{html.escape(str(exc))}"
+        # One attempt per window, regardless of outcome.
+        _take_profit_retry_at[hit.symbol] = time.time() + cfg.position_take_profit_retry_seconds
+        headers.append(
+            f"🎯 <b>单仓止盈触发</b>\n"
+            f"{html.escape(hit.symbol)} {hit.side} 浮盈 "
+            f"${hit.unrealized_pnl:+,.2f} ≥ 钱包净值 "
+            f"{cfg.position_take_profit_equity_pct:g}%（${hit.threshold_usd:,.2f}）\n\n{receipt}"
+        )
+
+    # Drop retry entries for symbols that are gone, so the dict cannot grow.
+    live_symbols = {row["symbol"] for row in await _follower_book_with_pnl()}
+    for symbol in list(_take_profit_retry_at):
+        if symbol not in live_symbols:
+            _take_profit_retry_at.pop(symbol, None)
+
+    text = "\n\n".join(headers)
+    if notifier:
+        try:
+            await notifier.send_message(text)
+        except Exception as exc:
+            logger.error(f"Take-profit notification failed: {exc}")
+    return text
+
+
+async def handle_risk(args: str = "") -> str:
+    """/risk: show or change the per-position take-profit switch at runtime."""
+    cfg = settings.risk_management
+    changed: list[str] = []
+    for token in (args or "").split():
+        low = token.strip().lower()
+        if low in ("on", "开", "开启", "true"):
+            cfg.position_take_profit_enabled = True
+            changed.append("开启")
+        elif low in ("off", "关", "关闭", "false"):
+            cfg.position_take_profit_enabled = False
+            changed.append("关闭")
+        else:
+            try:
+                pct = float(low.rstrip("%"))
+            except ValueError:
+                return (
+                    "用法：<code>/risk</code> 查看｜<code>/risk on</code>｜"
+                    "<code>/risk off</code>｜<code>/risk 3.5</code> 改阈值"
+                )
+            if not 0 <= pct <= 100:
+                return "❌ 阈值必须在 0 到 100 之间（0 等于关闭）。"
+            cfg.position_take_profit_equity_pct = pct
+            if pct == 0:
+                cfg.position_take_profit_enabled = False
+            changed.append(f"阈值 {pct:g}%")
+
+    lines = ["🎯 <b>单仓止盈</b>"]
+    if changed:
+        lines.append("已更新：" + "、".join(changed))
+        lines.append("")
+
+    equity = await get_follower_balance() if client else None
+    threshold = take_profit_threshold(equity, cfg.position_take_profit_equity_pct)
+    lines.append(
+        "状态：<b>已开启</b>" if cfg.position_take_profit_enabled else "状态：<b>已关闭</b>"
+    )
+    lines.append(f"阈值：钱包总净值的 {cfg.position_take_profit_equity_pct:g}%")
+    if threshold is not None:
+        lines.append(
+            f"当前净值 ${equity:,.2f} → 单个持仓浮盈 ≥ "
+            f"<b>${threshold:,.2f}</b> 自动平仓"
+        )
+    else:
+        lines.append("当前净值不可用，规则不会触发（避免按猜测的净值误平）")
+    lines.append(f"检查间隔：每 {cfg.position_take_profit_poll_seconds} 秒")
+    lines.append(
+        f"平仓失败后同币种 {cfg.position_take_profit_retry_seconds} 秒内不重试"
+    )
+
+    book = await _follower_book_with_pnl()
+    if book and threshold is not None:
+        lines.append("")
+        lines.append("<b>当前持仓</b>")
+        for row in book[:10]:
+            mark = " ✅ 已达阈值" if row["unrealized_pnl"] >= threshold else ""
+            lines.append(
+                f"• {html.escape(row['symbol'])} {row['side']}："
+                f"${row['unrealized_pnl']:+,.2f}{mark}"
+            )
+    if not cfg.position_take_profit_enabled:
+        lines.append("")
+        lines.append("发送 <code>/risk on</code> 开启。")
+    return "\n".join(lines)
+
+
 async def poll_target_fund_flow():
     """Watch the target wallet for deposits/withdrawals and alert on Telegram.
 
@@ -3653,6 +3832,32 @@ async def poll_target_fund_flow():
             raise
         except Exception as exc:
             logger.error(f"Target fund-flow poll failed: {exc}")
+
+
+async def poll_position_take_profit():
+    """Check the take-profit rule on a timer.
+
+    Always runs, even when the rule starts disabled: /risk turns it on at
+    runtime, and a loop that was never started could not react to that without
+    a restart. A disabled rule costs one flag check per tick.
+    """
+    cfg = settings.risk_management
+    if cfg.position_take_profit_enabled and cfg.position_take_profit_equity_pct > 0:
+        logger.info(
+            f"🎯 Position take-profit: ON — close a position once its unrealized "
+            f"profit reaches {cfg.position_take_profit_equity_pct:g}% of wallet "
+            f"equity (checked every {cfg.position_take_profit_poll_seconds}s)"
+        )
+    else:
+        logger.info("🎯 Position take-profit: OFF (send /risk on to enable)")
+    while True:
+        await asyncio.sleep(cfg.position_take_profit_poll_seconds)
+        try:
+            await check_position_take_profit_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(f"Position take-profit check failed: {exc}")
 
 
 # A follower holding twice (or half) its equity share of a target position is
@@ -4204,6 +4409,7 @@ async def main():
         telegram_bot.on_follow_requested = handle_follow
         telegram_bot.on_copy_existing_requested = handle_copy_existing
         telegram_bot.blocked_commands_callback = blocked_command_text
+        telegram_bot.risk_callback = handle_risk
         
         # Start Telegram bot
         await telegram_bot.start()
@@ -4218,6 +4424,10 @@ async def main():
     # Read-only monitoring, deliberately started even without Telegram and even
     # after /stop: a target withdrawal matters regardless of the copy state.
     asyncio.create_task(poll_target_fund_flow())
+
+    # The take-profit rule is the follower's own exit, so it is started too and
+    # gates itself on the runtime switch (/risk) instead of on startup config.
+    asyncio.create_task(poll_position_take_profit())
 
     try:
         # Get initial state

@@ -54,6 +54,8 @@ class TelegramBot:
         self.get_pnl_callback: Optional[Callable] = None
         self.get_leaderboard_callback: Optional[Callable] = None
         self.get_wallet_callback: Optional[Callable] = None
+        # /risk: show or change the per-position take-profit switch at runtime.
+        self.risk_callback: Optional[Callable] = None
         # Returns a refusal message (HTML) when the account cannot be used,
         # e.g. a live wallet that started with $0, else None. Applied only to
         # /orders, /copyloss and /close; read-only commands stay available.
@@ -108,6 +110,7 @@ class TelegramBot:
 /pnl - 查看收益摘要
 /leaderboard - 查看公开收益排行榜
 /wallet 地址 [数量] - 查询公开账户收益和最近成交
+/risk [on|off|3.5] - 单仓止盈：某仓浮盈达到钱包净值指定百分比就平掉（默认 3%）
 /follow 地址 - 更换跟单目标钱包
 /copyloss [序号...] [confirm] [force] - 复制目标有、你没有的仓位：先列清单，可只买指定序号，执行后回执；已持有/方向相反/刚复制过的自动跳过（确需在已持有的仓位上叠加加 force；可选 loss|profit 只看盈亏）
 /close [序号|币种|all] [confirm] - 平掉自己的仓位：先列清单，可选币种或序号，执行后回执
@@ -478,6 +481,21 @@ class TelegramBot:
             logger.error(f"Error getting PnL: {e}")
             await update.message.reply_text(f"❌ 获取收益失败：{e}")
 
+    async def _risk_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Show or change the single-position take-profit switch."""
+        if not self._check_authorized(update):
+            await update.message.reply_text("⛔ 未授权的聊天")
+            return
+        if not self.risk_callback:
+            await update.message.reply_text("风控开关尚未配置")
+            return
+        try:
+            text = await self.risk_callback(" ".join(context.args or []))
+            await update.message.reply_text(text, parse_mode="HTML")
+        except Exception as e:
+            logger.error(f"Error handling /risk: {e}")
+            await update.message.reply_text(f"❌ 风控操作失败：{e}")
+
     async def _wallet_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Show public account performance and newest fills for an address."""
         if not self._check_authorized(update):
@@ -530,6 +548,7 @@ class TelegramBot:
             BotCommand("copyloss", "复制目标有、你没有的仓位（带回执）"),
             BotCommand("close", "平掉自己的仓位（可选币种/序号，带回执）"),
             BotCommand("leaderboard", "查看收益排行榜"),
+            BotCommand("risk", "单仓止盈开关（浮盈达净值百分比平仓）"),
             BotCommand("stop", "停止跟单，保留仓位"),
         ]
 
@@ -627,6 +646,7 @@ class TelegramBot:
         self.app.add_handler(CommandHandler("pnl", self._pnl_command))
         self.app.add_handler(CommandHandler("leaderboard", self._leaderboard_command))
         self.app.add_handler(CommandHandler("wallet", self._wallet_command))
+        self.app.add_handler(CommandHandler("risk", self._risk_command))
         
         # Add callback query handler for buttons
         self.app.add_handler(CallbackQueryHandler(self._button_callback))
