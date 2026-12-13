@@ -3869,12 +3869,34 @@ POSITION_DRIFT_TOLERANCE = 2.0
 _POSITION_AUDIT_MAX_ROWS = 3
 
 
+def _pnl_text(value: Optional[float]) -> str:
+    """+$1,234 / -$48,213 / -$2.4M — sign outside the currency mark.
+
+    Exact to the dollar until seven figures; past that it compacts, because the
+    target's unrealized PnL on a multi-million book would otherwise dominate
+    the audit row it is attached to.
+    """
+    if value is None:
+        return "—"
+    if value == 0:
+        return "$0.00"
+    sign = "+" if value > 0 else "-"
+    if abs(value) >= 1_000_000:
+        return sign + _compact_usd(abs(value))
+    return f"{sign}${abs(value):,.0f}"
+
+
 def _book_snapshot(positions) -> dict[str, dict[str, Any]]:
     """Normalize live ``Position`` objects and simulated dicts to one shape.
 
     Both books are compared by notional, so the simulated path (which keeps no
     mark price) uses the entry price — it is the same quantity it was sized
     from, and a share comparison does not need mark-to-market precision.
+
+    ``pnl`` is the position's unrealized PnL as the exchange reports it. It is
+    only rendered for the target book: the follower's own total already sits at
+    the top of the hourly report, and per-symbol follower PnL would make each
+    audit row too long to read on a phone.
     """
     book: dict[str, dict[str, Any]] = {}
     if isinstance(positions, dict):
@@ -3885,7 +3907,12 @@ def _book_snapshot(positions) -> dict[str, dict[str, Any]]:
                 continue
             side = str(data.get("side") or ("LONG" if size > 0 else "SHORT")).upper()
             price = float(data.get("entry_price", 0.0) or 0.0)
-            book[str(symbol)] = {"side": side, "notional": abs(size) * price}
+            pnl = data.get("unrealized_pnl")
+            book[str(symbol)] = {
+                "side": side,
+                "notional": abs(size) * price,
+                "pnl": float(pnl) if pnl is not None else None,
+            }
         return book
     for pos in positions or []:
         if abs(pos.size) == 0:
@@ -3893,6 +3920,7 @@ def _book_snapshot(positions) -> dict[str, dict[str, Any]]:
         book[pos.symbol] = {
             "side": pos.side.value.upper(),
             "notional": abs(pos.notional_value),
+            "pnl": float(pos.unrealized_pnl) if pos.unrealized_pnl is not None else None,
         }
     return book
 
@@ -3922,6 +3950,12 @@ def compare_holdings(
 
     ``expected`` is the equity share (``None`` when either equity is unknown),
     in which case drift cannot be judged and is reported empty.
+
+    Each target row also carries ``target_pnl`` — the target's own unrealized
+    PnL on that symbol — and the audit carries ``target_pnl_total`` plus
+    ``target_equity``. That is the number the copy is trying to reproduce; a
+    missing position reads very differently when the target is up $48k on it
+    than when it is down $48k.
     """
     target = _book_snapshot(target_positions)
     follower = _book_snapshot(follower_positions)
@@ -3929,10 +3963,15 @@ def compare_holdings(
     if target_equity and follower_equity and target_equity > 0:
         expected = follower_equity / target_equity
 
+    pnls = [row["pnl"] for row in target.values() if row["pnl"] is not None]
     audit: dict[str, Any] = {
         "expected": expected,
         "target_count": len(target),
         "follower_count": len(follower),
+        "target_equity": target_equity,
+        "target_pnl_total": sum(pnls) if pnls else None,
+        "target_winners": sum(1 for pnl in pnls if pnl > 0),
+        "target_losers": sum(1 for pnl in pnls if pnl < 0),
         "reverse": [],
         "orphan": [],
         "drift": [],
@@ -3949,7 +3988,12 @@ def compare_holdings(
         held = follower.get(symbol)
         if held is None:
             audit["missing"].append(
-                {"symbol": symbol, "side": want["side"], "notional": want["notional"]}
+                {
+                    "symbol": symbol,
+                    "side": want["side"],
+                    "notional": want["notional"],
+                    "target_pnl": want["pnl"],
+                }
             )
             continue
         if held["side"] != want["side"]:
@@ -3960,6 +4004,7 @@ def compare_holdings(
                     "side": held["side"],
                     "target_notional": want["notional"],
                     "notional": held["notional"],
+                    "target_pnl": want["pnl"],
                 }
             )
             continue
@@ -3978,6 +4023,7 @@ def compare_holdings(
                         "notional": held["notional"],
                         "share": share,
                         "multiple": multiple,
+                        "target_pnl": want["pnl"],
                     }
                 )
 
@@ -3987,7 +4033,13 @@ def compare_holdings(
 
 
 def position_audit_text(audit: dict[str, Any]) -> str:
-    """Render :func:`compare_holdings` for the hourly Telegram report."""
+    """Render :func:`compare_holdings` for the hourly Telegram report.
+
+    The target's own unrealized PnL leads: the follower's total is already at
+    the top of the report, so putting the target's beside it turns two isolated
+    numbers into the one comparison that matters — "I am down $0 and it is up
+    $48k" is a different problem from "we are both down the same amount".
+    """
     expected = audit["expected"]
     header = (
         f"🔍 <b>持仓对照</b>｜目标 {audit['target_count']} 个"
@@ -3997,10 +4049,27 @@ def position_audit_text(audit: dict[str, Any]) -> str:
         header += f"｜净值比 1:{int(round(1 / expected))}"
     lines = [header]
 
+    total = audit.get("target_pnl_total")
+    if audit["target_count"] > 0 and total is not None:
+        summary = f"🎯 目标持仓浮盈：<b>{_pnl_text(total)}</b>"
+        equity = audit.get("target_equity")
+        if equity:
+            summary += f"（占目标净值 {total / equity * 100:+.2f}%）"
+        winners = audit.get("target_winners") or 0
+        losers = audit.get("target_losers") or 0
+        if winners or losers:
+            summary += f"｜{winners} 盈 {losers} 亏"
+        lines.append(summary)
+
+    # Where the problem rows start. The summary above is context, not a finding,
+    # so its presence must not suppress the all-clear line below.
+    first_problem = len(lines)
+
     for row in audit["reverse"]:
         lines.append(
             f"🚨 反向：<b>{html.escape(row['symbol'])}</b> "
             f"目标 {row['target_side']} ${row['target_notional']:,.0f}"
+            f" 浮盈 {_pnl_text(row.get('target_pnl'))}"
             f"｜你 {row['side']} ${row['notional']:,.0f}"
             "（与目标对赌，跟反了）"
         )
@@ -4014,7 +4083,9 @@ def position_audit_text(audit: dict[str, Any]) -> str:
         expected_pct = expected * 100
         lines.append(
             f"⚠️ 偏离：<b>{html.escape(row['symbol'])}</b> {row['side']} "
-            f"目标 ${row['target_notional']:,.0f}｜你 ${row['notional']:,.0f}"
+            f"目标 ${row['target_notional']:,.0f}"
+            f" 浮盈 {_pnl_text(row.get('target_pnl'))}"
+            f"｜你 ${row['notional']:,.0f}"
             f"（应占 {expected_pct:.4g}%，实占 {share_pct:.4g}%，"
             f"×{row['multiple']:.2f}）"
         )
@@ -4024,13 +4095,14 @@ def position_audit_text(audit: dict[str, Any]) -> str:
     for row in audit["missing"][:_POSITION_AUDIT_MAX_ROWS]:
         lines.append(
             f"ℹ️ 缺仓：<b>{html.escape(row['symbol'])}</b> "
-            f"{row['side']} ${row['notional']:,.0f}（目标有、你没有）"
+            f"{row['side']} ${row['notional']:,.0f}"
+            f" 浮盈 {_pnl_text(row.get('target_pnl'))}（目标有、你没有）"
         )
     missing_extra = len(audit["missing"]) - _POSITION_AUDIT_MAX_ROWS
     if missing_extra > 0:
         lines.append(f"   …另有 {missing_extra} 个目标仓位未持有")
 
-    if len(lines) == 1:
+    if len(lines) == first_problem:
         lines.append("✅ 持仓方向与比例都和目标一致")
     return "\n".join(lines)
 

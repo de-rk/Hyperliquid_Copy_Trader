@@ -31,15 +31,15 @@ def check(name: str, cond: bool, detail: str = ""):
     )
 
 
-def pos(symbol, side, size, price):
+def pos(symbol, side, size, price, pnl=0.0, mark=None):
     return Position(
         symbol=symbol,
         side=PositionSide.LONG if side == "LONG" else PositionSide.SHORT,
         size=size if side == "LONG" else -size,
         entry_price=price,
-        current_price=price,
+        current_price=price if mark is None else mark,
         leverage=10,
-        unrealized_pnl=0.0,
+        unrealized_pnl=pnl,
     )
 
 
@@ -64,8 +64,8 @@ def test_matching_book_is_quiet():
 
 
 def test_reverse_side_is_top_severity():
-    target = [pos("ETH", "SHORT", 2.0, 3_000.0)]          # $6,000 short
-    follower = [pos("ETH", "LONG", 0.05, 3_000.0)]        # $150 long
+    target = [pos("ETH", "SHORT", 2.0, 3_000.0, pnl=240.0)]   # $6,000 short, +$240
+    follower = [pos("ETH", "LONG", 0.05, 3_000.0)]            # $150 long
     result = audit(target, follower)
     check("反向进 reverse", len(result["reverse"]) == 1, str(result))
     check("反向不算缺仓", result["missing"] == [], str(result["missing"]))
@@ -73,7 +73,11 @@ def test_reverse_side_is_top_severity():
     check("反向记录双方方向", row["target_side"] == "SHORT" and row["side"] == "LONG", str(row))
     text = main.position_audit_text(result)
     check("文案点明对赌", "🚨 反向" in text and "与目标对赌" in text, text)
-    check("反向文案带目标方向", "目标 SHORT $6,000｜你 LONG $150" in text, text)
+    check(
+        "反向文案带目标方向与浮盈",
+        "目标 SHORT $6,000 浮盈 +$240｜你 LONG $150" in text,
+        text,
+    )
     check("反向时不提缺仓", "缺仓" not in text, text)
 
 
@@ -160,6 +164,57 @@ def test_simulated_book_uses_entry_price():
     check("模拟仓位能从符号推出方向", len(result["reverse"]) == 1, str(result))
 
 
+def test_target_pnl_is_reported():
+    """The audit has to say how the target's own book is doing.
+
+    "Missing xyz:SKHX" is a different problem depending on whether that position
+    is up $48k or down $48k for the target — the first is unearned profit the
+    copy skipped, the second is a loss the copy dodged.
+    """
+    target = [
+        pos("BTC", "LONG", 1.0, 50_000.0, pnl=1_200.0),
+        pos("xyz:SKHX", "SHORT", 1_000.0, 800.0, pnl=-48_213.0),
+    ]
+    result = audit(target, [])
+    check(
+        "汇总目标浮盈",
+        abs(result["target_pnl_total"] - (1_200.0 - 48_213.0)) < 1e-6,
+        str(result["target_pnl_total"]),
+    )
+    check(
+        "统计盈亏仓数",
+        result["target_winners"] == 1 and result["target_losers"] == 1,
+        str((result["target_winners"], result["target_losers"])),
+    )
+
+    text = main.position_audit_text(result)
+    check("汇总行给出合计", "🎯 目标持仓浮盈：<b>-$47,013</b>" in text, text)
+    check("汇总行给出占净值比", "占目标净值 -47.01%" in text, text)
+    check("汇总行给出盈亏仓数", "1 盈 1 亏" in text, text)
+    check(
+        "缺仓行带该仓浮盈",
+        "SHORT $800,000 浮盈 -$48,213（目标有、你没有）" in text,
+        text,
+    )
+    check("盈利仓显示正号", "LONG $50,000 浮盈 +$1,200" in text, text)
+    check("浮盈在结论行之前", text.index("目标持仓浮盈") < text.index("缺仓"), text)
+
+    no_equity = main.position_audit_text(audit(target, [], target_eq=None))
+    check("净值未知时不编造占比", "占目标净值" not in no_equity, no_equity)
+    check("净值未知时仍给合计", "🎯 目标持仓浮盈：<b>-$47,013</b>" in no_equity, no_equity)
+
+    empty = main.position_audit_text(audit([], []))
+    check("目标空仓时不打印浮盈行", "目标持仓浮盈" not in empty, empty)
+    check("目标空仓时仍给结论", "✅" in empty, empty)
+
+    # Simulated follower books carry no pnl key; the target still does.
+    sim_text = main.position_audit_text(
+        audit([pos("BTC", "LONG", 1.0, 50_000.0, pnl=900.0)], {"BTC": {"side": "LONG", "size": 0.01, "entry_price": 50_000.0}})
+    )
+    check("模拟账户也能看到目标浮盈", "+$900" in sim_text, sim_text)
+    check("比例吻合时仍给结论", "✅ 持仓方向与比例都和目标一致" in sim_text, sim_text)
+
+
 def test_symbols_are_html_escaped():
     target = [pos("A<B", "LONG", 1.0, 1_000.0)]
     text = main.position_audit_text(audit(target, []))
@@ -226,6 +281,7 @@ async def main_():
     test_drift_rows_are_capped()
     test_unknown_equity_skips_share_comparison()
     test_simulated_book_uses_entry_price()
+    test_target_pnl_is_reported()
     test_symbols_are_html_escaped()
     await test_hourly_report_embeds_the_audit()
 
