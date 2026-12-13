@@ -36,7 +36,16 @@ def check(name: str, cond: bool, detail: str = ""):
 
 
 class StubClient:
-    """Target equity is fixed; the abstraction probe answers ``default``."""
+    """Target equity is fixed; the abstraction probe answers ``default``.
+
+    ``get_user_state`` answers with the *fresh* target book. It defaults to
+    ``None`` (exchange read failed) so a suite that does not care falls back to
+    the cached snapshot and behaves as before.
+    """
+
+    def __init__(self, fresh_positions=None):
+        self.fresh_positions = fresh_positions
+        self.user_state_calls = 0
 
     async def get_portfolio_account_value(self, address):
         return TARGET_EQUITY
@@ -44,12 +53,25 @@ class StubClient:
     async def get_account_abstraction(self, address):
         return "default"
 
+    async def get_user_state(self, address, dex=None):
+        self.user_state_calls += 1
+        if self.fresh_positions is None:
+            return None
+        return SimpleNamespace(
+            positions=list(self.fresh_positions),
+            orders=[],
+            unrealized_pnl=sum(p.unrealized_pnl for p in self.fresh_positions),
+        )
+
 
 class StubMonitor:
+    """The event-driven snapshot: only moves when the target does something."""
+
     def __init__(self, positions):
         self.state = SimpleNamespace(
             positions=list(positions), unrealized_pnl=0.0, orders=[]
         )
+        self.current_state = self.state
 
     async def get_current_state(self):
         return self.state
@@ -83,7 +105,13 @@ def numbered_rows(text: str) -> list[str]:
     return [line for line in text.splitlines() if line[:2].rstrip(".").isdigit()]
 
 
-def configure(target_positions, held, *, balance=1_000.0, decimals=None):
+def configure(target_positions, held, *, balance=1_000.0, decimals=None, fresh=None):
+    """Wire the module for one /copyloss run.
+
+    ``fresh`` is what the exchange answers for the target *now*; ``None`` means
+    the read fails and the command falls back to the cached snapshot in
+    ``target_positions``.
+    """
     main.settings.simulated_trading = True
     main.settings.hyperliquid.wallet_address = "0xfollower00000000000000000000000000000000"
     main.settings.target_wallet = "0xtarget0000000000000000000000000000000000"
@@ -99,7 +127,7 @@ def configure(target_positions, held, *, balance=1_000.0, decimals=None):
         symbol: {"side": side.lower(), "size": size, "entry_price": entry}
         for symbol, (side, size, entry) in held.items()
     }
-    main.client = StubClient()
+    main.client = StubClient(fresh)
     main.monitor = StubMonitor(target_positions)
     main.executor = StubExecutor(decimals)
 
@@ -250,6 +278,30 @@ async def test_small_copy_is_not_blocked_by_a_ten_dollar_floor():
     )
 
 
+async def test_fresh_target_state_wins_over_the_cached_snapshot():
+    """The cached book only moves when the target trades.
+
+    Here it says BTC is down $100 (so `/copyloss loss` would list it); the
+    exchange says it is up $250. The command has to believe the exchange, or a
+    quiet afternoon keeps offering a position that is no longer a loser.
+    """
+    stale = [position("BTC", PositionSide.LONG, 0.10, 70_000.0, pnl=-100.0)]
+    fresh = [position("BTC", PositionSide.LONG, 0.10, 70_000.0, pnl=250.0)]
+    configure(stale, {}, fresh=fresh)
+    text = await main.handle_copy_existing("loss")
+    check("按实时盈亏筛选", "没有浮亏仓位" in text, text)
+    check("缓存里的浮亏不再被列出", "1. BTC LONG" not in text, text)
+    check("确实查了一次实时状态", main.client.user_state_calls == 1, str(main.client.user_state_calls))
+
+
+async def test_unreadable_target_state_falls_back_to_the_snapshot():
+    stale = [position("BTC", PositionSide.LONG, 0.10, 70_000.0, pnl=-100.0)]
+    configure(stale, {})            # fresh=None: the exchange read fails
+    text = await main.handle_copy_existing("loss")
+    check("读不到实时状态时回退缓存", "1. BTC LONG" in text, text)
+    check("回退不影响范围判断", "浮亏" in text, text)
+
+
 async def main_():
     await test_held_same_side_falls_out_of_the_list()
     await test_no_held_position_lists_everything()
@@ -264,6 +316,8 @@ async def main_():
     await test_policy_line_matches_new_scope()
     await test_guard_still_blocks_recent_copies()
     await test_small_copy_is_not_blocked_by_a_ten_dollar_floor()
+    await test_fresh_target_state_wins_over_the_cached_snapshot()
+    await test_unreadable_target_state_falls_back_to_the_snapshot()
 
     failed = [name for name, ok, _ in results if not ok]
     print(f"\n共 {len(results)} 项，通过 {len(results) - len(failed)}，失败 {len(failed)}")

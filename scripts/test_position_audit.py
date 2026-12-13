@@ -11,6 +11,7 @@ Run:  .venv/bin/python scripts/test_position_audit.py
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -215,6 +216,105 @@ def test_target_pnl_is_reported():
     check("比例吻合时仍给结论", "✅ 持仓方向与比例都和目标一致" in sim_text, sim_text)
 
 
+class FreshClient:
+    """Answers the target book the way the exchange would, right now."""
+
+    def __init__(self, positions, fail=False):
+        self.positions = positions
+        self.fail = fail
+        self.calls = 0
+
+    async def get_user_state(self, address, dex=None):
+        self.calls += 1
+        if self.fail:
+            raise RuntimeError("info api down")
+        return SimpleNamespace(positions=list(self.positions))
+
+
+async def test_audit_reads_the_target_fresh():
+    """Two consecutive hourly reports were identical because nothing moved.
+
+    ``monitor.current_state`` only refreshes when the target trades, so the
+    PnL in the audit was frozen at the target's last action while equity
+    (read fresh) kept changing: 1:13884 became 1:13825 and +$41,684 stayed
+    +$41,684. The audit must read the exchange, not the event cache.
+    """
+    stale = [pos("xyz:SKHX", "SHORT", 1_000.0, 800.0, pnl=41_684.0)]
+    fresh = [pos("xyz:SKHX", "SHORT", 1_000.0, 925.0, pnl=71_300.0)]
+    main.settings.target_wallet = "0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac"
+    main.client = FreshClient(fresh)
+    main.monitor = SimpleNamespace(current_state=SimpleNamespace(positions=stale))
+
+    positions = await main.read_target_positions()
+    check("取的是交易所实时状态", positions[0].unrealized_pnl == 71_300.0, str(positions[0].unrealized_pnl))
+    check("实时状态覆盖缓存价格", positions[0].current_price == 925.0, str(positions[0].current_price))
+    check("只查一次", main.client.calls == 1, str(main.client.calls))
+
+    main.client = FreshClient(fresh, fail=True)
+    positions = await main.read_target_positions()
+    check("实时读取失败时回退缓存", positions[0].unrealized_pnl == 41_684.0, str(positions[0].unrealized_pnl))
+
+    main.client = FreshClient([])
+    main.client.get_user_state = lambda address, dex=None: _none()
+    main.monitor = SimpleNamespace(current_state=None)
+    check("读不到也没有缓存时返回 None", await main.read_target_positions() is None, "")
+
+    main.client = FreshClient(fresh)
+    main.monitor = None
+    positions = await main.read_target_positions()
+    check("没有监控器也能出对照", positions[0].unrealized_pnl == 71_300.0, str(positions))
+
+
+async def _none():
+    return None
+
+
+class ReportClient(FreshClient):
+    """Target book plus target equity, the two reads the hourly report makes."""
+
+    def __init__(self, positions, equity):
+        super().__init__(positions)
+        self.equity = equity
+
+    async def get_portfolio_account_value(self, address):
+        return self.equity
+
+
+async def test_hourly_report_uses_the_fresh_target_pnl():
+    """Two identical hourly reports are the symptom this guards against.
+
+    The cached snapshot repeats yesterday's marks; the report must print the
+    exchange's number and must not print the stale one anywhere.
+    """
+    stale = [pos("xyz:SKHX", "SHORT", 1_000.0, 800.0, pnl=41_684.0)]
+    fresh = [pos("xyz:SKHX", "SHORT", 1_000.0, 925.0, pnl=71_300.0)]
+    main.settings.simulated_trading = True
+    main.settings.target_wallet = "0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac"
+    main.is_stopped = False
+    main.simulated_balance = 85.6
+    main.simulated_pnl = 0.0
+    main.simulated_positions = {}
+    main.trades_copied_count = 0
+    main.monitor = SimpleNamespace(current_state=SimpleNamespace(positions=stale))
+    main.client = ReportClient(fresh, equity=1_187_000.0)
+    main.notifier = CaptureService()
+
+    try:
+        sent = await main.send_hourly_report_once()
+        check("报告发出去了", sent and len(main.notifier.sent) == 1, str(main.notifier.sent))
+        message = main.notifier.sent[0]
+        check("报告用的是实时浮盈", "浮盈 +$71,300" in message, message)
+        check("历史浮盈没有残留", "$41,684" not in message, message)
+        check("名义额按实时价重算", "$925,000" in message, message)
+
+        main.notifier.sent.clear()
+        main.monitor = SimpleNamespace(current_state=None)
+        sent = await main.send_hourly_report_once()
+        check("监控未就绪时不发报", sent is False and main.notifier.sent == [], str(main.notifier.sent))
+    finally:
+        main.settings.simulated_trading = False
+
+
 def test_symbols_are_html_escaped():
     target = [pos("A<B", "LONG", 1.0, 1_000.0)]
     text = main.position_audit_text(audit(target, []))
@@ -282,6 +382,8 @@ async def main_():
     test_unknown_equity_skips_share_comparison()
     test_simulated_book_uses_entry_price()
     test_target_pnl_is_reported()
+    await test_audit_reads_the_target_fresh()
+    await test_hourly_report_uses_the_fresh_target_pnl()
     test_symbols_are_html_escaped()
     await test_hourly_report_embeds_the_audit()
 

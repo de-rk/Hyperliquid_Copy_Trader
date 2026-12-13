@@ -720,8 +720,12 @@ async def handle_copy_existing(
             "<code>profit</code> 再按盈亏收窄。"
         )
 
-    state = await monitor.get_current_state()
-    if not state:
+    # Fresh read: the list is filtered by each position's *current* PnL when
+    # `loss` / `profit` is used, and by mark price when sizing. The monitor
+    # snapshot would answer with whatever the target looked like the last time
+    # it traded, which can be hours ago.
+    target_positions = await read_target_positions()
+    if target_positions is None:
         return "❌ 无法读取目标钱包当前状态，请稍后再试。"
 
     target_equity = await client.get_portfolio_account_value(settings.target_wallet)
@@ -750,7 +754,7 @@ async def handle_copy_existing(
     # PnL: a symbol already on the follower's book is out of scope, because the
     # copy would either duplicate it or fight it. ``force`` re-admits the
     # same-side case only - an opposite-side order would close or flip.
-    in_scope = select_existing_positions(state.positions, rule)
+    in_scope = select_existing_positions(target_positions, rule)
     candidates: list = []
     skipped_held: list = []
     skipped_opposite: list = []
@@ -772,7 +776,7 @@ async def handle_copy_existing(
         narrowed = "" if rule == "all" else scope_name
         return (
             f"ℹ️ 目标当前没有{narrowed}仓位"
-            f"（共 {len(state.positions)} 个持仓），无需操作。"
+            f"（共 {len(target_positions)} 个持仓），无需操作。"
         )
     if not candidates:
         return _nothing_to_copy_text(in_scope, skipped_held, skipped_opposite, force)
@@ -2577,6 +2581,36 @@ async def _get_follower_state():
     return await client.get_user_state(settings.hyperliquid.wallet_address)
 
 
+async def read_target_positions() -> Optional[list]:
+    """Target's open positions as of *now*, not as of its last event.
+
+    ``monitor.current_state`` is event-driven: it refreshes when the target
+    trades or changes an order, so a quiet hour leaves the marks — and the
+    unrealized PnL derived from them — frozen at whenever the target last
+    acted. Equity is read fresh every time, so a report that mixed the two
+    showed a moving denominator against a static numerator: the ratio changed,
+    the profit did not.
+
+    Anything read-only that reports target numbers (the hourly audit,
+    ``/copyloss``) asks the exchange here and only falls back to the cached
+    snapshot when that read fails. The copy path keeps using the monitor
+    snapshot, because a fill must be judged against the book as it was when the
+    fill landed, not one fetched a moment later.
+    """
+    if client is not None and settings.target_wallet:
+        try:
+            fresh = await client.get_user_state(settings.target_wallet)
+        except Exception as exc:
+            logger.error(f"Failed to read fresh target state: {exc}")
+            fresh = None
+        if fresh is not None:
+            return fresh.positions
+        logger.warning("Fresh target state unavailable; using the cached snapshot")
+    if monitor is not None and monitor.current_state is not None:
+        return monitor.current_state.positions
+    return None
+
+
 def _format_performance(performance: dict) -> str:
     lines = []
     for label in ("24H", "7D", "30D"):
@@ -4107,65 +4141,82 @@ def position_audit_text(audit: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+async def send_hourly_report_once() -> bool:
+    """Assemble and send one report. ``False`` means this tick was skipped.
+
+    Split out of the loop so the numbers that reach Telegram can be asserted
+    without waiting an hour: the target's PnL here came from a cached snapshot
+    for eight days straight before anyone noticed two identical reports.
+    """
+    if is_stopped or not notifier or not monitor or not monitor.current_state:
+        return False
+
+    state = await _get_follower_state() if not settings.simulated_trading else None
+    if settings.simulated_trading:
+        account_pnl = simulated_pnl
+        account_balance = simulated_balance
+        open_positions = len(simulated_positions)
+        open_orders = 0
+    elif not state:
+        return False
+    else:
+        account_pnl = state.unrealized_pnl
+        account_balance = await get_follower_balance()
+        if account_balance is None:
+            return False
+        open_positions = len(state.positions)
+        open_orders = len(state.orders)
+
+    # Target-vs-follower book diff. A failed equity read only disables the
+    # share comparison; direction and missing-symbol warnings still go out,
+    # and the report itself never dies.
+    position_audit = ""
+    try:
+        target_equity = (
+            await client.get_portfolio_account_value(settings.target_wallet)
+            if client is not None and settings.target_wallet
+            else None
+        )
+        # Fresh read on purpose: the monitor snapshot only moves when the
+        # target trades, so reusing it would repeat last hour's marks next to
+        # a freshly fetched equity.
+        target_positions = await read_target_positions()
+        follower_book = (
+            simulated_positions if settings.simulated_trading else state.positions
+        )
+        if target_positions is None:
+            logger.warning("No target positions available; skipping the position audit")
+        else:
+            position_audit = position_audit_text(
+                compare_holdings(
+                    target_positions,
+                    follower_book,
+                    target_equity,
+                    account_balance,
+                )
+            )
+    except Exception as exc:
+        logger.error(f"Position audit failed: {exc}")
+
+    await notifier.send_hourly_report(
+        trades_copied=trades_copied_count,
+        account_pnl_usd=account_pnl,
+        account_pnl_pct=(account_pnl / account_balance * 100) if account_balance > 0 else 0,
+        open_positions=open_positions,
+        open_orders=open_orders,
+        target_wallet=settings.target_wallet,
+        copy_status=copying_status(),
+        position_audit=position_audit,
+    )
+    return True
+
+
 async def send_hourly_reports():
     """Send hourly reports via Telegram"""
     while True:
         try:
             await asyncio.sleep(3600)  # Wait 1 hour
-            
-            if not is_stopped and notifier and monitor and monitor.current_state:
-                state = await _get_follower_state() if not settings.simulated_trading else None
-                if settings.simulated_trading:
-                    account_pnl = simulated_pnl
-                    account_balance = simulated_balance
-                    open_positions = len(simulated_positions)
-                    open_orders = 0
-                elif not state:
-                    continue
-                else:
-                    account_pnl = state.unrealized_pnl
-                    account_balance = await get_follower_balance()
-                    if account_balance is None:
-                        continue
-                    open_positions = len(state.positions)
-                    open_orders = len(state.orders)
-
-                # Target-vs-follower book diff. A failed equity read only
-                # disables the share comparison; direction and missing-symbol
-                # warnings still go out, and the report itself never dies.
-                position_audit = ""
-                try:
-                    target_equity = (
-                        await client.get_portfolio_account_value(settings.target_wallet)
-                        if client is not None and settings.target_wallet
-                        else None
-                    )
-                    follower_book = (
-                        simulated_positions
-                        if settings.simulated_trading
-                        else state.positions
-                    )
-                    position_audit = position_audit_text(
-                        compare_holdings(
-                            monitor.current_state.positions,
-                            follower_book,
-                            target_equity,
-                            account_balance,
-                        )
-                    )
-                except Exception as exc:
-                    logger.error(f"Position audit failed: {exc}")
-
-                await notifier.send_hourly_report(
-                    trades_copied=trades_copied_count,
-                    account_pnl_usd=account_pnl,
-                    account_pnl_pct=(account_pnl / account_balance * 100) if account_balance > 0 else 0,
-                    open_positions=open_positions,
-                    open_orders=open_orders,
-                    target_wallet=settings.target_wallet,
-                    copy_status=copying_status(),
-                    position_audit=position_audit,
-                )
+            await send_hourly_report_once()
         except Exception as e:
             logger.error(f"Error sending hourly report: {e}")
 
