@@ -87,7 +87,7 @@ def test_skip_shown_when_newer_than_success():
         "xyz:SKHX",
         "Close Short",
         "没有匹配的跟随仓位",
-        "Follower position is absent or side is None; reduce-only close skipped",
+        "Follower holds long position, not short; reduce-only close skipped",
         "成交跟单",
     )
     text = main.copy_activity_text()
@@ -134,7 +134,7 @@ async def test_notify_copy_failure_records_skip():
         follower_size=0.0,
         price=839.0,
         category="没有匹配的跟随仓位",
-        reason="Follower position is absent or side is None; reduce-only close skipped",
+        reason="Follower holds long position, not short; reduce-only close skipped",
         fill_id="9001",
     )
     skip = main.last_copy_skip

@@ -1825,33 +1825,9 @@ async def _mirror_new_order(order_data: dict):
         # the raw execution side (BUY/SELL).
         if reduce_only and target_position:
             notification_side = f"CLOSE {target_position.side.value.upper()}"
-        if settings.copy_rules.auto_adjust_size and not reduce_only:
-            follower_balance = await get_follower_balance()
-            target_balance = await client.get_portfolio_account_value(settings.target_wallet)
-            if follower_balance is None or target_balance is None or target_balance <= 0:
-                await _notify_copy_failure(
-                    symbol=symbol, direction=notification_side, target_size=target_size,
-                    follower_size=0, price=price, category="钱包总资金查询失败",
-                    reason="Unable to read portfolio account value for proportional sizing",
-                    fill_id=target_oid, stage="镜像交易",
-                )
-                return
-            ratio = follower_balance / target_balance
-            our_size = target_size * ratio
-        else:
-            our_size = target_size
 
-        leverage = calculate_adjusted_leverage(
-            target_leverage,
-            settings.leverage.adjustment_ratio,
-            symbol,
-            await executor.get_max_leverage(symbol),
-        )
-        # Apply the same hard exposure and margin ceilings used by fill copies
-        # before sending a live resting order.
-        position_cap = settings.sizing.max_position_size
-        max_size = position_cap / price if position_cap is not None else float("inf")
         follower_dex_state = None
+        follower_close_size = 0.0
         if reduce_only:
             if settings.simulated_trading:
                 simulated_position = simulated_positions.get(symbol)
@@ -1883,6 +1859,51 @@ async def _mirror_new_order(order_data: dict):
                     if follower_position and follower_position.side == position_side
                     else 0.0
                 )
+            if follower_close_size <= 0:
+                # A reduce-only target order cannot reduce anything on the
+                # follower (no matching position). Mirror it as an ordinary
+                # opening order in the order's own direction: a reduce-only
+                # BUY (Close Short) opens a LONG instead of being skipped.
+                opened_side = (
+                    PositionSide.SHORT
+                    if position_side == PositionSide.LONG
+                    else PositionSide.LONG
+                )
+                logger.info(
+                    f"Follower holds no {position_side.value} {symbol}; mirroring "
+                    f"reduce-only target order {target_oid} as a new {opened_side.value} position"
+                )
+                position_side = opened_side
+                reduce_only = False
+                notification_side = f"OPEN {position_side.value.upper()}"
+
+        if settings.copy_rules.auto_adjust_size and not reduce_only:
+            follower_balance = await get_follower_balance()
+            target_balance = await client.get_portfolio_account_value(settings.target_wallet)
+            if follower_balance is None or target_balance is None or target_balance <= 0:
+                await _notify_copy_failure(
+                    symbol=symbol, direction=notification_side, target_size=target_size,
+                    follower_size=0, price=price, category="钱包总资金查询失败",
+                    reason="Unable to read portfolio account value for proportional sizing",
+                    fill_id=target_oid, stage="镜像交易",
+                )
+                return
+            ratio = follower_balance / target_balance
+            our_size = target_size * ratio
+        else:
+            our_size = target_size
+
+        leverage = calculate_adjusted_leverage(
+            target_leverage,
+            settings.leverage.adjustment_ratio,
+            symbol,
+            await executor.get_max_leverage(symbol),
+        )
+        # Apply the same hard exposure and margin ceilings used by fill copies
+        # before sending a live resting order.
+        position_cap = settings.sizing.max_position_size
+        max_size = position_cap / price if position_cap is not None else float("inf")
+        if reduce_only:
             target_pre_close_size = (
                 target_position.size
                 if target_position and target_position.side == position_side
@@ -1894,7 +1915,7 @@ async def _mirror_new_order(order_data: dict):
             )
             our_size = follower_close_size * close_ratio
         else:
-            if not settings.simulated_trading:
+            if not settings.simulated_trading and follower_dex_state is None:
                 follower_dex_state = await client.get_user_state(
                     settings.hyperliquid.wallet_address,
                     dex=perp_dex_for_symbol(symbol),
@@ -2187,7 +2208,7 @@ async def on_order_fill(fill_data: dict):
             side = mirror.get("side", "long")
             direction = str(fill_data.get("dir", ""))
             position = simulated_positions.get(symbol)
-            is_close = mirror.get("reduce_only") or "Close" in direction or "Reduce" in direction
+            is_close = bool(mirror.get("reduce_only"))
             if is_close:
                 if position:
                     remaining = max(0.0, abs(position["size"]) - follower_fill_size)
@@ -2331,14 +2352,33 @@ async def on_order_fill(fill_data: dict):
                 follower_size = follower_position.size if follower_position else 0
                 follower_side = follower_position.side.value if follower_position else None
 
-            if follower_size <= 0 or follower_side != position_side.value:
+            if follower_size <= 0:
+                # The target reduced a position the follower does not hold
+                # (e.g. it was already closed by the take-profit rule, or was
+                # never copied). A reduce-only order would be rejected, so
+                # mirror the fill as an ordinary opening order in the fill's
+                # own direction: Close Short is a BUY and opens a LONG.
+                opened_side = (
+                    PositionSide.SHORT
+                    if position_side == PositionSide.LONG
+                    else PositionSide.LONG
+                )
+                logger.info(
+                    f"No follower {position_side.value} position for {symbol}; "
+                    f"mirroring {direction} as a new {opened_side.value} position"
+                )
+                is_closing = False
+                is_opening = True
+                position_side = opened_side
+            elif follower_side != position_side.value:
                 logger.info(f"No matching follower {position_side.value} position for {symbol}; skipping reduce-only fill")
                 await _notify_copy_failure(symbol=symbol, direction=direction, target_size=target_size,
                                            price=price, category="没有匹配的跟随仓位",
-                                           reason=f"Follower position is absent or side is {follower_side}; reduce-only close skipped",
+                                           reason=f"Follower holds {follower_side} position, not {position_side.value}; reduce-only close skipped",
                                            fill_id=fill_id)
                 return
 
+        if is_closing:
             target_pre_close_size = float(fill_data.get("_target_pre_close_size", 0.0))
             if (
                 target_pre_close_size <= 0
