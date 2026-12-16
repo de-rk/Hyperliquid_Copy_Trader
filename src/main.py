@@ -103,6 +103,17 @@ restart_requested = asyncio.Event()
 trades_copied_count = 0
 bot_start_time = None
 
+# Copy-path liveness. "🟢 正在跟单" with zero copies for three days used to be
+# indistinguishable from a dead fill feed, because copy-failure alerts are
+# suppressed for the fill stage (logged only). These counters let the hourly
+# report and /status say how many target fills actually arrived, what the last
+# one was, and why the most recent one was not copied.
+target_fills_seen = 0
+last_target_fill_at: Optional[datetime] = None
+last_target_fill_desc = ""
+last_copy_skip: Optional[dict] = None
+last_copy_success_at: Optional[datetime] = None
+
 # Simulated account tracking
 simulated_balance = 0.0
 simulated_positions = {}  # symbol -> {'size': float, 'entry_price': float, 'side': str}
@@ -239,6 +250,79 @@ def copying_status() -> str:
             )
         return f"⏸️ 暂停跟单{since}（持仓保留，不复制新成交与挂单）"
     return "🟢 正在跟单"
+
+
+def _record_target_fill(symbol: str, direction: str, size: float) -> None:
+    global target_fills_seen, last_target_fill_at, last_target_fill_desc
+    target_fills_seen += 1
+    last_target_fill_at = datetime.now(timezone.utc)
+    last_target_fill_desc = f"{direction} {size:.4g} {symbol}"
+
+
+def _record_copy_success() -> None:
+    global last_copy_success_at
+    last_copy_success_at = datetime.now(timezone.utc)
+
+
+def _record_copy_skip(symbol: str, direction: str, category: str, reason: str, stage: str) -> None:
+    global last_copy_skip
+    last_copy_skip = {
+        "at": datetime.now(timezone.utc),
+        "symbol": symbol or "?",
+        "direction": str(direction or ""),
+        "category": category,
+        "reason": reason,
+        "stage": stage,
+    }
+
+
+def _ago_text(when: Optional[datetime]) -> str:
+    if when is None:
+        return "—"
+    seconds = max(0.0, (datetime.now(timezone.utc) - when).total_seconds())
+    if seconds < 60:
+        return "刚刚"
+    if seconds < 3600:
+        return f"{int(seconds // 60)} 分钟前"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)} 小时前"
+    return f"{int(seconds // 86400)} 天前"
+
+
+def copy_activity_text() -> str:
+    """Say whether target fills arrive, and why the latest one was not copied.
+
+    Two states used to look identical on Telegram: "the bot is simply not
+    trading because the target hasn't traded" and "the fill feed is dead, so
+    the bot will never trade again". The second case shows as 已复制成交 0 with
+    正在跟单 forever, because fill-stage failures are logged, not pushed.
+    """
+    if target_fills_seen == 0:
+        return (
+            "📡 <b>目标成交：</b>自启动以来一笔都没收到"
+            "（成交订阅没连上，或目标确实没交易）"
+        )
+    lines = [
+        f"📡 <b>目标成交：</b>收到 {target_fills_seen} 笔｜"
+        f"最近 {_ago_text(last_target_fill_at)}："
+        f"{html.escape(last_target_fill_desc)}"
+    ]
+    if last_copy_success_at is not None:
+        lines.append(f"✅ <b>最近复制成功：</b>{_ago_text(last_copy_success_at)}")
+    skip = last_copy_skip
+    # Only the latest outcome matters: a skip that a later success already
+    # overtook is history, and printing it next to "已复制成交 N" would read
+    # like the current fill failed.
+    if skip and (last_copy_success_at is None or skip["at"] > last_copy_success_at):
+        stage = str(skip.get("stage") or "")
+        stage_suffix = f"（{html.escape(stage)}）" if stage and stage != "成交跟单" else ""
+        lines.append(
+            f"⏭️ <b>最近未复制：</b>{_ago_text(skip['at'])}{stage_suffix}｜"
+            f"{html.escape(str(skip['category']))}｜"
+            f"{html.escape(str(skip['symbol']))} {html.escape(str(skip['direction']))} — "
+            f"{html.escape(str(skip['reason']))}"
+        )
+    return "\n".join(lines)
 
 
 def existing_position_policy_text() -> str:
@@ -2044,6 +2128,7 @@ async def _notify_copy_failure(
     stage: str = "成交跟单",
 ) -> None:
     """Send a best-effort Telegram diagnosis without masking the original failure."""
+    _record_copy_skip(symbol, direction, category, reason, stage)
     logger.warning(
         f"Copy failure [{category}] {symbol} {direction}: {reason} "
         f"target={target_size:.8f} follower={follower_size:.8f}"
@@ -2131,6 +2216,12 @@ async def on_order_fill(fill_data: dict):
         if target_oid not in counted_mirror_order_ids:
             counted_mirror_order_ids.add(target_oid)
             trades_copied_count += 1
+            _record_copy_success()
+            _record_target_fill(
+                str(fill_data.get("coin", "")),
+                str(fill_data.get("dir", "")),
+                target_fill_size,
+            )
         logger.info(
             f"Target fill acknowledged for mirrored order {target_oid}; "
             "no duplicate follower order will be submitted"
@@ -2172,6 +2263,8 @@ async def on_order_fill(fill_data: dict):
         if ">" in direction:
             logger.warning(f"Skipping position flip until it can be reconciled safely: {direction}")
             return
+
+        _record_target_fill(symbol, direction, target_size)
 
         is_closing = "close" in direction_lower or "reduce" in direction_lower
         is_opening = "open" in direction_lower or "add" in direction_lower
@@ -2434,6 +2527,7 @@ async def on_order_fill(fill_data: dict):
 
         _remember_fill(fill_id)
         trades_copied_count += 1
+        _record_copy_success()
         logger.success(
             f"Fill copied: {symbol} {order_side.value} size={our_size:.8f} "
             f"target_size={target_size:.8f} reduce_only={is_closing}"
@@ -2540,6 +2634,7 @@ async def get_status() -> str:
 💼 <b>账户余额：</b>${balance:,.2f}
 📈 <b>未实现盈亏：</b>${pnl:,.2f}
 📊 <b>已复制成交：</b>{trades_copied_count}
+{copy_activity_text()}
 📍 <b>持仓数：</b>{len(simulated_positions) if settings.simulated_trading else (len(follower_state.positions) if follower_state else 0)}
 
 <b>自己的持仓</b>
@@ -4207,6 +4302,7 @@ async def send_hourly_report_once() -> bool:
         target_wallet=settings.target_wallet,
         copy_status=copying_status(),
         position_audit=position_audit,
+        copy_activity=copy_activity_text(),
     )
     return True
 

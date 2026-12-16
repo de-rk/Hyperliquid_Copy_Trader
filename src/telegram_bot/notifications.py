@@ -248,16 +248,21 @@ class NotificationService:
         target_wallet: str,
         copy_status: str = "",
         position_audit: str = "",
+        copy_activity: str = "",
     ):
         """Send hourly trading report.
 
         ``position_audit`` is pre-rendered by the caller (it owns the exchange
         models and the HTML escaping) and sits below the counters, so the
         operator reads "what changed" first and "what drifted" second.
+        ``copy_activity`` answers "已复制成交 0 是目标没交易，还是跟单本身没跑":
+        how many target fills actually reached the bot and why the newest one
+        was not mirrored.
         """
         
         pnl_emoji = "📈" if account_pnl_usd > 0 else "📉"
         status_line = f"🤖 <b>跟单状态：</b>{copy_status}\n" if copy_status else ""
+        activity_line = f"\n{copy_activity}" if copy_activity else ""
         audit_block = f"{position_audit}\n\n" if position_audit else ""
         
         message = f"""
@@ -266,7 +271,7 @@ class NotificationService:
 <b>目标：</b><code>{target_wallet[:10]}...{target_wallet[-6:]}</code>
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━
-{status_line}📈 <b>已复制成交：</b>{trades_copied}
+{status_line}📈 <b>已复制成交：</b>{trades_copied}{activity_line}
 💰 <b>账户未实现盈亏：</b>{pnl_emoji} ${account_pnl_usd:,.2f} ({account_pnl_pct:+.2f}%)
 📍 <b>持仓数：</b>{open_positions}
 📝 <b>挂单数：</b>{open_orders}
