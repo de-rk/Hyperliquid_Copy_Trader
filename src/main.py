@@ -32,15 +32,22 @@ from version import build_stamp
 # Setup logging
 setup_logger(settings.log_file, settings.log_level)
 
-async def min_order_notional(symbol: str, price: float) -> Optional[float]:
-    """The exchange's real floor for one order: a single size tick.
+# Hyperliquid rejects any order whose value is below $10 ("MinTradeNtl").
+# A partial fill can be smaller than $10, which is why small fills in this
+# account's history did not mean the exchange accepted sub-$10 orders. The one
+# exception is a single reduce-only order that closes the whole position.
+HYPERLIQUID_MIN_ORDER_VALUE_USD = 10.0
 
-    Hyperliquid only requires the size to be a multiple of ``10^-szDecimals``
-    and rejects anything finer; it does not enforce a $10 minimum notional on
-    HIP-3 markets. This account has filled ``xyz:SKHX`` orders worth $1.33,
-    so a program-side $10 gate was silently skipping trades the exchange would
-    have accepted. Sizing now stops at one lot and leaves the accept/reject
-    decision to the exchange.
+
+async def min_order_notional(
+    symbol: str, price: float, *, closing_whole_position: bool = False
+) -> Optional[float]:
+    """The exchange's real floor for one order.
+
+    Two limits apply: the size must be a multiple of ``10^-szDecimals``, and
+    the order value must be at least $10 (``MinTradeNtl``). The $10 floor does
+    not apply to a single reduce-only order that closes the whole position, so
+    callers passing ``closing_whole_position=True`` only enforce one lot.
 
     ``None`` means the lot size could not be read; callers then send the order
     unchanged rather than inventing a limit.
@@ -55,7 +62,10 @@ async def min_order_notional(symbol: str, price: float) -> Optional[float]:
         return None
     if asset is None:
         return None
-    return price * (10.0 ** -int(asset.sz_decimals))
+    lot_value = price * (10.0 ** -int(asset.sz_decimals))
+    if closing_whole_position:
+        return lot_value
+    return max(lot_value, HYPERLIQUID_MIN_ORDER_VALUE_USD)
 
 
 def cap_position_value(requested_value: float, *hard_limits: Optional[float]) -> float:
@@ -128,6 +138,11 @@ counted_mirror_order_ids: set[str] = set()
 # sufficient because the target websocket is the source of truth for this run;
 # a restart takes a fresh baseline and never cancels unrelated follower orders.
 mirrored_orders: dict[str, dict] = {}
+# (symbol, side) -> {"size": target_size, "price": weighted_price}. A target
+# fill whose proportional follower share is below the exchange's $10 order
+# minimum cannot be sent on its own; keep accumulating same-side opening fills
+# until the combined share clears the floor. Cleared when the target closes.
+pending_copy_open_sizes: dict[tuple[str, str], dict[str, float]] = {}
 # A burst of small target orders can exhaust the exchange action bucket. Queue
 # matching intents briefly, then mirror their aggregate as one follower order.
 pending_order_batches: dict[str, list[dict]] = {}
@@ -460,18 +475,18 @@ async def copy_existing_position_snapshot(
         settings.sizing.max_position_size,
     )
     record["notional"] = capped_position_value
-    lot_value = await min_order_notional(
+    min_value = await min_order_notional(
         pos.symbol, pos.current_price or pos.entry_price
     )
-    if lot_value is not None and capped_position_value < lot_value:
+    if min_value is not None and capped_position_value < min_value:
         logger.warning(
             f"⚠️  Skipping Position {index}/{total}: {pos.symbol}; "
-            f"allowed value ${capped_position_value:.2f} is below one lot "
-            f"(${lot_value:.2f})"
+            f"allowed value ${capped_position_value:.2f} is below the "
+            f"exchange minimum (${min_value:.2f})"
         )
         record["reason"] = (
-            f"可下单金额 ${capped_position_value:.2f} 不足最小下单单位 "
-            f"${lot_value:.2f}"
+            f"可下单金额 ${capped_position_value:.2f} 低于最小下单金额 "
+            f"${min_value:.2f}"
         )
         return record
     if capped_position_value < requested_position_value:
@@ -725,9 +740,8 @@ async def estimate_copy_execution(
             "basis": basis,
             "capped": executable < requested - 0.005,
             "unknown": available is None,
-            # One size tick at the current price: the only floor the program
-            # applies, because the exchange's own $10 minimum does not exist
-            # on HIP-3 markets.
+            # One order must clear Hyperliquid's $10 minimum value (and one
+            # size tick if that is larger).
             "min_notional": await min_order_notional(
                 pos.symbol, pos.current_price or pos.entry_price
             ),
@@ -938,10 +952,10 @@ async def handle_copy_existing(
         exec_note = (
             f"｜实下 ≈ ${exec_value:,.0f}" if plan and plan["capped"] else ""
         )
-        lot_value = (plan or {}).get("min_notional")
+        min_value = (plan or {}).get("min_notional")
         below_min = (
-            f"｜⚠️ 不足一个最小下单单位（${lot_value:,.2f}），将被跳过"
-            if lot_value and exec_value < lot_value and not guard_note
+            f"｜⚠️ 低于最小下单金额（${min_value:,.2f}），将被跳过"
+            if min_value and exec_value < min_value and not guard_note
             else ""
         )
         lines.append(
@@ -1946,12 +1960,22 @@ async def _mirror_new_order(order_data: dict):
                 return
             max_size = min(max_size, max_order_notional / price)
         our_size = min(our_size, max_size)
-        lot_value = await min_order_notional(symbol, price)
-        if lot_value is not None and our_size * price < lot_value:
+        closes_whole_position = (
+            reduce_only
+            and follower_close_size > 0
+            and our_size >= follower_close_size - 1e-12
+        )
+        min_value = await min_order_notional(
+            symbol, price, closing_whole_position=closes_whole_position
+        )
+        if min_value is not None and our_size * price < min_value:
             await _notify_copy_failure(
                 symbol=symbol, direction=notification_side, target_size=target_size,
-                follower_size=our_size, price=price, category="低于最小下单单位",
-                reason=f"Mirrored order ${our_size * price:.2f} is below one lot (${lot_value:.2f})",
+                follower_size=our_size, price=price, category="低于最小下单金额",
+                reason=(
+                    f"Mirrored order ${our_size * price:.2f} is below the "
+                    f"${min_value:.2f} exchange minimum"
+                ),
                 fill_id=target_oid,
                 stage="镜像交易",
             )
@@ -2341,6 +2365,12 @@ async def on_order_fill(fill_data: dict):
             await monitor.get_current_state()
             target_position = _target_position(symbol)
         if is_closing:
+            pending_key = (symbol, position_side.value)
+            if pending_copy_open_sizes.pop(pending_key, None) is not None:
+                logger.info(
+                    f"Discarding buffered opening size for {symbol} "
+                    f"{position_side.value}: target is reducing"
+                )
             if settings.simulated_trading:
                 simulated_position = simulated_positions.get(symbol)
                 follower_size = abs(simulated_position["size"]) if simulated_position else 0
@@ -2406,20 +2436,27 @@ async def on_order_fill(fill_data: dict):
                 f"Proportional close for {symbol}: target closed {close_ratio:.2%}; "
                 f"follower closes {our_size:.8f} of {follower_size:.8f}"
             )
-            # A partial close below one size tick must wait for more fills from
-            # the same target order. Once the target is fully flat, force the
-            # final reduce-only order so the follower cannot retain a residual
-            # position indefinitely.
-            lot_value = await min_order_notional(symbol, price)
+            # A partial close below the exchange minimum ($10, or one lot if
+            # larger) must wait for more fills from the same target order.
+            # Hyperliquid exempts a single reduce-only order that closes the
+            # whole position, so a full close goes out even below the floor.
+            min_value = await min_order_notional(symbol, price)
             if (
-                lot_value is not None
-                and our_size * price < lot_value
+                min_value is not None
+                and our_size * price < min_value
                 and not target_fully_closed
             ):
-                logger.info(f"Reduce-only residual for {symbol} is below one lot (${lot_value:.2f}); leaving it open")
+                logger.info(
+                    f"Reduce-only partial close for {symbol} is below the "
+                    f"exchange minimum (${min_value:.2f}); leaving it open"
+                )
                 await _notify_copy_failure(symbol=symbol, direction=direction, target_size=target_size,
-                                           follower_size=our_size, price=price, category="低于最小下单单位",
-                                           reason=f"Reduce-only ${our_size * price:.2f} is below one lot (${lot_value:.2f}); waiting for more fills",
+                                           follower_size=our_size, price=price, category="低于最小下单金额",
+                                           reason=(
+                                               f"Partial reduce-only ${our_size * price:.2f} is below the "
+                                               f"${min_value:.2f} exchange minimum; waiting for a larger "
+                                               "reduction or a full close"
+                                           ),
                                            fill_id=fill_id)
                 return
 
@@ -2436,6 +2473,31 @@ async def on_order_fill(fill_data: dict):
                     reduce_only=True,
                 )
         else:
+            # A small follower account can get a per-fill share below
+            # Hyperliquid's $10 minimum. Combine it with earlier same-side
+            # opening fills still waiting instead of sending a rejected order.
+            pending_key = (symbol, position_side.value)
+            for stale_key in [
+                key for key in pending_copy_open_sizes
+                if key[0] == symbol and key[1] != position_side.value
+            ]:
+                pending_copy_open_sizes.pop(stale_key, None)
+            pending_open = pending_copy_open_sizes.get(pending_key)
+            if pending_open:
+                buffered_size = float(pending_open.get("size", 0.0) or 0.0)
+                if buffered_size > 0:
+                    buffered_price = float(pending_open.get("price", price) or price)
+                    combined_size = target_size + buffered_size
+                    price = (
+                        price * target_size + buffered_price * buffered_size
+                    ) / combined_size
+                    target_size = combined_size
+                    logger.info(
+                        f"Combining buffered opening fills for {symbol} "
+                        f"{position_side.value}: target size={target_size:.8f} "
+                        f"avg price=${price:,.4f}"
+                    )
+
             target_balance = await client.get_portfolio_account_value(settings.target_wallet)
             if settings.copy_rules.auto_adjust_size:
                 if target_balance is None or target_balance <= 0:
@@ -2454,6 +2516,7 @@ async def on_order_fill(fill_data: dict):
                                            price=price, category="跟单数量为零", reason="Calculated follower size is zero",
                                            fill_id=fill_id)
                 return
+            uncapped_size = our_size
 
             target_leverage = target_position.leverage if target_position else 1.0
             if target_position is None:
@@ -2520,18 +2583,49 @@ async def on_order_fill(fill_data: dict):
                 if remaining_position_value is not None else float("inf")
             )
             our_size = min(our_size, max_size_from_margin, max_size_from_position_limit)
-            lot_value = await min_order_notional(symbol, price)
-            if lot_value is not None and our_size * price < lot_value:
+            min_value = await min_order_notional(symbol, price)
+            if min_value is not None and our_size * price < min_value:
+                if uncapped_size * price < min_value:
+                    # The proportional share itself is below the exchange
+                    # floor; hold it and add the next same-side fill.
+                    pending_copy_open_sizes[pending_key] = {
+                        "size": target_size,
+                        "price": price,
+                    }
+                    logger.info(
+                        f"Buffering small {symbol} {position_side.value} copy: "
+                        f"follower ${our_size * price:.2f} is below the "
+                        f"${min_value:.2f} exchange minimum; accumulated target "
+                        f"size={target_size:.8f}"
+                    )
+                    await _notify_copy_failure(
+                        symbol=symbol, direction=direction, target_size=target_size,
+                        follower_size=our_size, price=price, category="低于最小下单金额",
+                        reason=(
+                            f"Follower ${our_size * price:.2f} is below the "
+                            f"${min_value:.2f} exchange minimum; buffered with "
+                            f"target size {target_size:.4f} for the next fill"
+                        ),
+                        fill_id=fill_id,
+                    )
+                    _remember_fill(fill_id)
+                    return
                 logger.warning(
                     f"Skipping {symbol}: copied fill value ${our_size * price:.2f} is below "
-                    f"one lot (${lot_value:.2f}) after margin/position-cap limits"
+                    f"the exchange minimum (${min_value:.2f}) after margin/position-cap limits"
                 )
-                await _notify_copy_failure(symbol=symbol, direction=direction, target_size=target_size,
-                                           follower_size=our_size, price=price, category="低于最小下单单位",
-                                           reason=f"Follower ${our_size * price:.2f} is below one lot (${lot_value:.2f}) after risk limits",
-                                           fill_id=fill_id)
+                await _notify_copy_failure(
+                    symbol=symbol, direction=direction, target_size=target_size,
+                    follower_size=our_size, price=price, category="低于最小下单金额",
+                    reason=(
+                        f"Follower ${our_size * price:.2f} is below the "
+                        f"${min_value:.2f} exchange minimum after margin/position-cap limits"
+                    ),
+                    fill_id=fill_id,
+                )
                 return
 
+            pending_copy_open_sizes.pop(pending_key, None)
             order_side = OrderSide.BUY if position_side == PositionSide.LONG else OrderSide.SELL
             async with trade_execution_lock:
                 if is_stopped:
@@ -3476,6 +3570,7 @@ async def handle_follow(address: str) -> str:
             except Exception as exc:
                 logger.warning(f"Unable to cancel old mirror order: {exc}")
         mirrored_orders.clear()
+        pending_copy_open_sizes.clear()
         pending_order_batches.clear()
         for task in pending_order_tasks.values():
             if not task.done():
@@ -3516,6 +3611,7 @@ async def handle_stop():
     pending_order_batches.clear()
     pending_target_order_ids.clear()
     pending_target_fills.clear()
+    pending_copy_open_sizes.clear()
 
     # Wait for an already-started copy action before cancelling orders. Once
     # this lock is held, no earlier mirror coroutine can submit after /stop.
@@ -4554,14 +4650,14 @@ async def main():
                     margin_limited_value,
                     settings.sizing.max_position_size,
                 )
-                lot_value = await min_order_notional(
+                min_value = await min_order_notional(
                     pos.symbol, pos.current_price or pos.entry_price
                 )
-                if lot_value is not None and capped_position_value < lot_value:
+                if min_value is not None and capped_position_value < min_value:
                     logger.warning(
                         f"⚠️  Skipping Position {i}/{len(startup_positions)}: {pos.symbol}; "
-                        f"allowed value ${capped_position_value:.2f} is below one lot "
-                        f"(${lot_value:.2f})"
+                        f"allowed value ${capped_position_value:.2f} is below the "
+                        f"exchange minimum (${min_value:.2f})"
                     )
                     continue
                 if capped_position_value < target_position_value * auto_ratio:

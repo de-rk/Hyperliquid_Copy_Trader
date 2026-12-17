@@ -260,20 +260,23 @@ async def test_guard_still_blocks_recent_copies():
     os.environ.pop("COPY_LEDGER_PATH", None)
 
 
-async def test_small_copy_is_not_blocked_by_a_ten_dollar_floor():
-    """A $5 proportional copy is legal on HIP-3 and must still be offered."""
+async def test_small_copy_below_ten_dollars_is_marked():
+    """A $5 proportional copy is below Hyperliquid's $10 order minimum."""
     configure(BOARD, {}, balance=71.5, decimals={"BTC": 5})
     text = await main.handle_copy_existing()
     rows = numbered_rows(text)
-    check("$10 以下仍进编号", any("BTC LONG" in row for row in rows), text)
-    check("不再出现 $10 最低提示", "最低" not in text, text)
+    check(
+        "$10 以下仍进编号并标记跳过",
+        any("BTC LONG" in row and "低于最小下单金额" in row for row in rows),
+        text,
+    )
 
-    # 0.35 < one lot (0.00001 BTC = $0.70): nothing the exchange could accept.
+    # $0.35 is below both the $10 minimum and one lot; still marked clearly.
     configure(BOARD, {}, balance=5.0, decimals={"BTC": 5})
     text = await main.handle_copy_existing()
     check(
-        "不足一个 tick 才标记跳过",
-        "不足一个最小下单单位" in text,
+        "极小额同样标记低于最小下单金额",
+        "低于最小下单金额" in text,
         text,
     )
 
@@ -315,7 +318,7 @@ async def main_():
     await test_selection_numbers_follow_the_filtered_list()
     await test_policy_line_matches_new_scope()
     await test_guard_still_blocks_recent_copies()
-    await test_small_copy_is_not_blocked_by_a_ten_dollar_floor()
+    await test_small_copy_below_ten_dollars_is_marked()
     await test_fresh_target_state_wins_over_the_cached_snapshot()
     await test_unreadable_target_state_falls_back_to_the_snapshot()
 
