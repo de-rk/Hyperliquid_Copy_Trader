@@ -289,31 +289,28 @@ async def test_unified_budget_is_spent_as_margin():
     check("第二笔按剩余保证金缩量", abs(second - expected) < 0.05, f"{second} vs {expected}")
 
 
-async def test_minimum_is_ten_dollars_except_full_close():
-    """Hyperliquid rejects standalone orders below $10 (MinTradeNtl).
+async def test_minimum_is_one_lot_on_hip3_and_ten_dollars_on_main_dex():
+    """HIP-3 (xyz:) symbols trade below $10: only one size tick applies there.
 
-    The old $1.33 xyz:SKHX fill was a partial fill of a larger order, not a
-    sub-$10 order; today's rejected SMSN orders were all $0.78-$3.13. The one
-    exemption is a reduce-only order that closes the whole position.
+    Main-DEX perps keep Hyperliquid's $10 MinTradeNtl floor. A reduce-only
+    order that closes the whole position is only bound by one lot anywhere.
     """
     configure(simulated=True, balance=10_000.0, cap=5.0)
     main.client = StubClient({})
     main.executor = StubExecutor({"xyz:SKHX": 3})
     plan = (await main.estimate_copy_execution([position()], RATIO))["xyz:SKHX"]
-    check("最小下单金额是 $10", abs(plan["min_notional"] - 10.0) < 1e-9, str(plan["min_notional"]))
-    check("$5 的一笔低于最小下单金额", plan["executable"] < plan["min_notional"],
+    check("HIP-3 最小下单额是一手", abs(plan["min_notional"] - 828.36 * 0.001) < 1e-6,
+          str(plan["min_notional"]))
+    check("$5 的一笔高于一手门槛", plan["executable"] > plan["min_notional"],
           f"{plan['executable']} vs {plan['min_notional']}")
 
-    # A lot worth more than $10 raises the floor to one lot.
-    main.executor = StubExecutor({"xyz:SKHX": 0})
-    plan = (await main.estimate_copy_execution([position()], RATIO))["xyz:SKHX"]
-    check("一手价值高于 $10 时取一手", abs(plan["min_notional"] - 828.36) < 1e-6,
-          str(plan["min_notional"]))
-    main.executor = StubExecutor({"xyz:SKHX": 3})
-    check("整仓平仓按一手而非 $10",
-          abs(await main.min_order_notional("xyz:SKHX", 828.36, closing_whole_position=True)
-              - 828.36 * 0.001) < 1e-6)
+    main.executor = StubExecutor({"BTC": 5})
+    check("主 DEX 最小下单额是 $10",
+          abs(await main.min_order_notional("BTC", 50_000.0) - 10.0) < 1e-9)
+    check("主 DEX 整仓平仓按一手而非 $10",
+          abs(await main.min_order_notional("BTC", 50_000.0, closing_whole_position=True) - 0.5) < 1e-9)
 
+    main.executor = StubExecutor({"xyz:SKHX": 3})
     plan = (await main.estimate_copy_execution([position(symbol="xyz:NEW")], RATIO))["xyz:NEW"]
     check("取不到 tick 时不设门槛", plan["min_notional"] is None)
 
@@ -337,7 +334,7 @@ async def run():
     await test_account_mode_is_cached()
     await test_live_cap_matches_preview_in_unified_mode()
     await test_unified_budget_is_spent_as_margin()
-    await test_minimum_is_ten_dollars_except_full_close()
+    await test_minimum_is_one_lot_on_hip3_and_ten_dollars_on_main_dex()
     test_receipt_uses_fill_numbers()
 
     failed = [name for name, ok, _ in results if not ok]
