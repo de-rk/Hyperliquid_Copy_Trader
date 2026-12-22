@@ -2718,6 +2718,7 @@ async def get_status() -> str:
 📈 <b>未实现盈亏：</b>${pnl:,.2f}
 📊 <b>已复制成交：</b>{trades_copied_count}
 {copy_activity_text()}
+{take_profit_status_text(balance)}
 📍 <b>持仓数：</b>{len(simulated_positions) if settings.simulated_trading else (len(follower_state.positions) if follower_state else 0)}
 
 <b>自己的持仓</b>
@@ -3953,6 +3954,30 @@ async def check_position_take_profit_once() -> Optional[str]:
     return text
 
 
+def take_profit_status_text(equity: Optional[float] = None) -> str:
+    """One line for /status and the hourly report: on/off plus the live threshold.
+
+    A 3% rule that silently does nothing because the switch is off is
+    indistinguishable from a rule that is on but has not fired, so both views
+    state the switch and the dollar threshold computed from the same equity the
+    rule itself uses.
+    """
+    cfg = settings.risk_management
+    pct = cfg.position_take_profit_equity_pct
+    if not cfg.position_take_profit_enabled or pct <= 0:
+        return "🎯 <b>单仓止盈：</b>已关闭（发 /risk on 开启）"
+    threshold = take_profit_threshold(equity, pct)
+    if threshold is None:
+        return (
+            f"🎯 <b>单仓止盈：</b>已开启｜浮盈 ≥ 净值 {pct:g}%"
+            "（净值不可用时不触发）"
+        )
+    return (
+        f"🎯 <b>单仓止盈：</b>已开启｜浮盈 ≥ 净值 {pct:g}%"
+        f"（当前约 ${threshold:,.2f}）自动平仓"
+    )
+
+
 async def handle_risk(args: str = "") -> str:
     """/risk: show or change the per-position take-profit switch at runtime."""
     cfg = settings.risk_management
@@ -4386,6 +4411,7 @@ async def send_hourly_report_once() -> bool:
         copy_status=copying_status(),
         position_audit=position_audit,
         copy_activity=copy_activity_text(),
+        take_profit_status=take_profit_status_text(account_balance),
     )
     return True
 

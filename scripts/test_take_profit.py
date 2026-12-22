@@ -13,6 +13,7 @@ Run:  .venv/bin/python scripts/test_take_profit.py
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -239,6 +240,107 @@ async def test_handle_risk_toggles_without_restart():
     check("超范围被拒", "0 到 100" in text, text)
 
 
+
+# --- visibility ---------------------------------------------------------------
+
+def test_status_text_states_switch_and_threshold():
+    cfg = main.settings.risk_management
+    old = (cfg.position_take_profit_enabled, cfg.position_take_profit_equity_pct)
+    try:
+        cfg.position_take_profit_enabled = False
+        cfg.position_take_profit_equity_pct = 3.0
+        off = main.take_profit_status_text(50.0)
+        check("关闭时写明已关闭并提示 /risk on", "已关闭" in off and "/risk on" in off, off)
+
+        cfg.position_take_profit_enabled = True
+        on = main.take_profit_status_text(50.0)
+        check("开启时显示阈值金额", "已开启" in on and "$1.50" in on, on)
+
+        unknown = main.take_profit_status_text(None)
+        check("净值未知时说明不触发", "已开启" in unknown and "净值不可用" in unknown, unknown)
+    finally:
+        cfg.position_take_profit_enabled, cfg.position_take_profit_equity_pct = old
+
+
+async def test_hourly_report_carries_take_profit_state():
+    from telegram_bot.notifications import NotificationService
+
+    class Capture(NotificationService):
+        def __init__(self):
+            self.chat_id = "test"
+            self.enabled = True
+            self.sent = []
+
+        async def send_message(self, message, parse_mode="HTML"):
+            self.sent.append(message)
+            return True
+
+    service = Capture()
+    await service.send_hourly_report(
+        trades_copied=0,
+        account_pnl_usd=1.41,
+        account_pnl_pct=3.01,
+        open_positions=1,
+        open_orders=0,
+        target_wallet="0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac",
+        copy_status="🟢 正在跟单",
+        take_profit_status=main.take_profit_status_text(50.0),
+    )
+    message = service.sent[0]
+    check("报告里有单仓止盈状态", "单仓止盈" in message, message)
+    check("止盈行在挂单数之后", message.index("挂单数") < message.index("单仓止盈"), message)
+
+    service.sent.clear()
+    await service.send_hourly_report(
+        trades_copied=0, account_pnl_usd=0.0, account_pnl_pct=0.0,
+        open_positions=0, open_orders=0,
+        target_wallet="0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac",
+    )
+    check("未传止盈状态时不留空行", "单仓止盈" not in service.sent[0] and "\n\n\n" not in service.sent[0], service.sent[0])
+
+
+async def test_report_once_passes_take_profit_status():
+    cfg = main.settings.risk_management
+    old_cfg = (cfg.position_take_profit_enabled, cfg.position_take_profit_equity_pct)
+    snapshot = (
+        main.settings.simulated_trading, main.settings.target_wallet,
+        main.is_stopped, main.simulated_balance, main.simulated_pnl,
+        main.simulated_positions, main.monitor, main.client, main.notifier,
+    )
+
+    class Recorder:
+        def __init__(self):
+            self.kwargs = None
+
+        async def send_hourly_report(self, **kwargs):
+            self.kwargs = kwargs
+            return True
+
+    try:
+        main.settings.simulated_trading = True
+        main.settings.target_wallet = "0x62f87be0f6c6145e809b852b1f7d3ab84975e7ac"
+        main.is_stopped = False
+        main.simulated_balance = 50.0
+        main.simulated_pnl = 1.5
+        main.simulated_positions = {}
+        main.monitor = SimpleNamespace(current_state=SimpleNamespace(positions=[]))
+        main.client = None
+        recorder = Recorder()
+        main.notifier = recorder
+        cfg.position_take_profit_enabled = True
+        cfg.position_take_profit_equity_pct = 3.0
+        sent = await main.send_hourly_report_once()
+        status = (recorder.kwargs or {}).get("take_profit_status", "")
+        check("报告带上止盈开关与阈值", sent and "已开启" in status and "$1.50" in status, str(status))
+    finally:
+        cfg.position_take_profit_enabled, cfg.position_take_profit_equity_pct = old_cfg
+        (
+            main.settings.simulated_trading, main.settings.target_wallet,
+            main.is_stopped, main.simulated_balance, main.simulated_pnl,
+            main.simulated_positions, main.monitor, main.client, main.notifier,
+        ) = snapshot
+
+
 async def main_():
     test_threshold_scales_with_equity()
     test_switch_off_means_no_threshold()
@@ -261,6 +363,9 @@ async def main_():
     await test_retry_window_expires()
     await test_multiple_hits_close_in_profit_order()
     await test_handle_risk_toggles_without_restart()
+    test_status_text_states_switch_and_threshold()
+    await test_hourly_report_carries_take_profit_state()
+    await test_report_once_passes_take_profit_status()
 
     failed = [name for name, ok, _ in results if not ok]
     print(f"\n共 {len(results)} 项，通过 {len(results) - len(failed)}，失败 {len(failed)}")
