@@ -3909,11 +3909,48 @@ async def check_target_fund_flow_once() -> None:
 def target_loss_copy_status_text() -> str:
     cfg = settings.risk_management
     if not cfg.target_loss_copy_enabled or cfg.target_loss_copy_equity_pct <= 0:
-        return "📉 <b>目标单仓亏损追单：</b>已关闭"
+        return "📉 <b>目标单仓亏损追单：</b>已关闭（发 /lossrisk on 开启）"
     return (
         f"📉 <b>目标单仓亏损追单：</b>已开启｜浮亏 ≥ 目标净值 "
         f"{cfg.target_loss_copy_equity_pct:g}%｜每 {cfg.position_take_profit_poll_seconds} 秒检查"
     )
+
+
+async def handle_loss_risk(args: str = "") -> str:
+    """Show or change target loss-copy settings for this process."""
+    cfg = settings.risk_management
+    enabled = cfg.target_loss_copy_enabled
+    pct = cfg.target_loss_copy_equity_pct
+    for token in (args or "").lower().split():
+        if token in ("on", "开", "开启", "true"):
+            enabled = True
+            if pct <= 0:
+                pct = 10.0
+        elif token in ("off", "关", "关闭", "false"):
+            enabled = False
+        else:
+            try:
+                value = float(token.rstrip("%"))
+            except ValueError:
+                return ("用法：<code>/lossrisk</code> 查看｜<code>/lossrisk on</code>｜"
+                        "<code>/lossrisk off</code>｜<code>/lossrisk 10</code> 改阈值")
+            if not math.isfinite(value) or not 0 <= value <= 100:
+                return "❌ 阈值必须在 0 到 100 之间（0 等于关闭）。"
+            pct = value
+            if pct == 0:
+                enabled = False
+    cfg.target_loss_copy_enabled = enabled
+    cfg.target_loss_copy_equity_pct = pct
+    lines = ["📉 <b>目标单仓亏损追单</b>",
+             f"状态：<b>{'已开启' if enabled and pct > 0 else '已关闭'}</b>",
+             f"阈值：目标账户净值的 {pct:g}%",
+             f"检查间隔：每 {cfg.position_take_profit_poll_seconds} 秒"]
+    if client:
+        equity = await client.get_portfolio_account_value(settings.target_wallet)
+        if equity is not None and math.isfinite(equity) and equity > 0:
+            lines.append(f"目标净值 ${equity:,.2f}｜触发浮亏 ≥ ${equity * pct / 100:,.2f}")
+    lines.append("运行时设置重启后恢复为 .env 配置。")
+    return "\n".join(lines)
 
 
 async def check_target_loss_copy_once() -> None:
@@ -4890,6 +4927,7 @@ async def main():
         telegram_bot.on_copy_existing_requested = handle_copy_existing
         telegram_bot.blocked_commands_callback = blocked_command_text
         telegram_bot.risk_callback = handle_risk
+        telegram_bot.loss_risk_callback = handle_loss_risk
         
         # Start Telegram bot
         await telegram_bot.start()
