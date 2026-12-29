@@ -271,6 +271,14 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "风控与额度",
         "某仓平仓失败后，同一币种在该秒数内不重试，避免反复撞交易所报错。",
     ),
+    EnvVar(
+        "TARGET_LOSS_COPY_ENABLED", "true", "风控与额度",
+        "目标单仓浮亏达到目标账户净值阈值时，自动复制尚未持有的仓位。",
+    ),
+    EnvVar(
+        "TARGET_LOSS_COPY_EQUITY_PCT", "10", "风控与额度",
+        "目标单仓浮亏占目标账户总净值的百分比；0 关闭。",
+    ),
     # ------------------------------------------------- TARGET FUND FLOW
     EnvVar(
         "TARGET_EQUITY_FLOW_ENABLED",

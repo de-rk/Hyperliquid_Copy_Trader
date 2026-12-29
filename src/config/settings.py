@@ -162,6 +162,11 @@ class RiskManagementConfig(BaseModel):
     # rejecting venue does not get hammered once per poll.
     position_take_profit_retry_seconds: int = 300
 
+    # Copy a missing target position when its loss reaches this share of the
+    # target's total equity. Independent of the follower's take-profit rule.
+    target_loss_copy_enabled: bool = True
+    target_loss_copy_equity_pct: float = 10.0
+
 
 class TargetEquityFlowConfig(BaseModel):
     """Watch the followed wallet for deposits/withdrawals.
@@ -341,6 +346,12 @@ class Settings(BaseModel):
         ))
         risk.position_take_profit_retry_seconds = _non_negative_int(
             'POSITION_TAKE_PROFIT_RETRY_SECONDS', risk.position_take_profit_retry_seconds
+        )
+        risk.target_loss_copy_enabled = os.getenv(
+            'TARGET_LOSS_COPY_ENABLED', 'true'
+        ).strip().lower() in ('true', '1', 'yes', 'on')
+        risk.target_loss_copy_equity_pct = _non_negative_float(
+            'TARGET_LOSS_COPY_EQUITY_PCT', risk.target_loss_copy_equity_pct
         )
 
         # Blocked assets

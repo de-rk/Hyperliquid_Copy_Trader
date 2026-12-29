@@ -1,5 +1,6 @@
 import asyncio
 import html
+import math
 import os
 import tempfile
 import time
@@ -27,6 +28,7 @@ from hyperliquid.client import LEADERBOARD_MIN_ROI_BASE_USD, HyperliquidClient
 from hyperliquid.models import PositionSide, OrderSide
 from copy_engine import WalletMonitor, TradeExecutor
 from copy_engine.take_profit import select_take_profit, take_profit_threshold
+from copy_engine.target_loss import load_loss_copy_state, save_loss_copy_state, target_loss_hits
 from version import build_stamp
 
 # Setup logging
@@ -388,6 +390,8 @@ async def copy_existing_position_snapshot(
     index: int,
     total: int,
     force: bool = False,
+    automatic_target: Optional[str] = None,
+    before_order=None,
 ) -> dict[str, Any]:
     """Copy one currently-open target position at the live market price.
 
@@ -399,7 +403,12 @@ async def copy_existing_position_snapshot(
     not once per batch: the follower's live book (read from the same call that
     prices the order) and the on-disk ledger of earlier manual copies.
     """
-    target_position_value = abs(pos.size) * pos.entry_price
+    reference_price = pos.current_price if automatic_target else pos.entry_price
+    reference_price = abs(float(reference_price or 0))
+    if automatic_target and (not math.isfinite(reference_price) or reference_price <= 0
+                             or not math.isfinite(auto_ratio) or auto_ratio <= 0):
+        return {"ok": False, "reason": "目标价格或跟单比例无效", "order_attempted": False}
+    target_position_value = abs(pos.size) * reference_price
     requested_position_value = target_position_value * auto_ratio
     record: dict[str, Any] = {
         "symbol": pos.symbol,
@@ -416,6 +425,7 @@ async def copy_existing_position_snapshot(
         "target_pnl": position_unrealized_pnl(pos),
         "fill_price": None,
         "fill_size": None,
+        "order_attempted": False,
     }
 
     follower_dex_state = None
@@ -441,8 +451,33 @@ async def copy_existing_position_snapshot(
     if blocked:
         logger.warning(f"   ⏭  Skipping {pos.symbol}: {blocked['text']}")
         record["blocked"] = True
+        record["block_code"] = blocked["code"]
         record["reason"] = blocked["text"]
         return record
+
+    if automatic_target:
+        # Automatic copies must respect the same entry restrictions as live fills.
+        if pos.symbol.upper() in settings.copy_rules.blocked_assets:
+            record["reason"] = "币种在黑名单中"
+            return record
+        if settings.simulated_trading:
+            count = len(simulated_positions)
+            exposure = sum(
+                abs(float(row.get("size", 0) or 0)) *
+                float(row.get("entry_price", 0) or 0)
+                for row in simulated_positions.values()
+            )
+        else:
+            full_state = await _get_follower_state()
+            if full_state is None:
+                record["reason"] = "无法读取跟随钱包全部仓位"
+                return record
+            count = len(full_state.positions)
+            exposure = sum(abs(p.notional_value) for p in full_state.positions)
+        limit = settings.copy_rules.max_open_trades
+        if limit is not None and count >= limit:
+            record["reason"] = "已达到最大持仓数"
+            return record
 
     your_leverage = calculate_adjusted_leverage(
         target_leverage=pos.leverage,
@@ -458,7 +493,7 @@ async def copy_existing_position_snapshot(
         order_side,
         your_leverage,
         dex_state=follower_dex_state,
-        prepare_leverage=True,
+        prepare_leverage=not bool(automatic_target),
     )
     if max_order_notional is None:
         logger.error(f"   ❌ Cannot read available order capacity for {pos.symbol}")
@@ -470,6 +505,10 @@ async def copy_existing_position_snapshot(
         max_order_notional,
         settings.sizing.max_position_size,
     )
+    if automatic_target and settings.sizing.max_total_exposure is not None:
+        capped_position_value = min(
+            capped_position_value, max(0.0, settings.sizing.max_total_exposure - exposure)
+        )
     record["notional"] = capped_position_value
     min_value = await min_order_notional(
         pos.symbol, pos.current_price or pos.entry_price
@@ -493,7 +532,7 @@ async def copy_existing_position_snapshot(
         )
 
     your_position_value = capped_position_value
-    your_size = your_position_value / pos.entry_price if pos.entry_price > 0 else 0
+    your_size = your_position_value / reference_price if reference_price > 0 else 0
     margin_needed = your_position_value / your_leverage
 
     logger.info("")
@@ -501,16 +540,51 @@ async def copy_existing_position_snapshot(
     logger.info(f"   Target: {pos.size:.4f} @ ${pos.entry_price:,.2f} ({pos.leverage}x)")
     logger.info(f"   Target Value: ${target_position_value:,.2f}")
     logger.info(f"   Target Unrealized PnL: ${position_unrealized_pnl(pos):,.2f}")
-    logger.success(f"   → Your Size: {your_size:.4f} @ ${pos.entry_price:,.2f} ({your_leverage}x)")
+    logger.success(f"   → Your Size: {your_size:.4f} @ ${reference_price:,.2f} ({your_leverage}x)")
     logger.success(f"   → Your Value: ${your_position_value:,.2f}")
     logger.success(f"   → Margin: ${margin_needed:,.2f}")
 
-    result = await executor.execute_market_order(
-        symbol=pos.symbol,
-        side=order_side,
-        size=your_size,
-        leverage=your_leverage,
-    )
+    async with trade_execution_lock:
+        if is_stopped or (automatic_target and (
+            is_paused or settings.target_wallet.lower() != automatic_target
+        )):
+            record["reason"] = "跟单已停止、暂停或目标已切换"
+            return record
+        if automatic_target:
+            held_now = await _follower_positions_by_symbol()
+            if held_now is None:
+                record["reason"] = "无法读取跟随钱包持仓"
+                return record
+            blocked = copy_guard_block(pos, held_now)
+            if blocked:
+                record.update(blocked=True, block_code=blocked["code"], reason=blocked["text"])
+                return record
+            if is_stopped or is_paused or settings.target_wallet.lower() != automatic_target:
+                record["reason"] = "跟单已停止、暂停或目标已切换"
+                return record
+            if not settings.simulated_trading:
+                if not await executor.prepare_leverage(pos.symbol, your_leverage):
+                    record["reason"] = "设置杠杆失败"
+                    return record
+                if is_stopped or is_paused or settings.target_wallet.lower() != automatic_target:
+                    record["reason"] = "跟单已停止、暂停或目标已切换"
+                    return record
+        if before_order:
+            # Persist the attempt before submitting: a timeout or restart must
+            # not cause another order for the same loss episode.
+            before_order()
+        record["order_attempted"] = True
+        result = await executor.execute_market_order(
+            symbol=pos.symbol,
+            side=order_side,
+            size=your_size,
+            leverage=your_leverage,
+        )
+        if result:
+            copy_ledger.record(
+                pos.symbol, pos.side.value.upper(), your_position_value, str(result),
+                simulated=settings.simulated_trading,
+            )
     if not result:
         detail = (getattr(executor, "last_error", "") or "").strip()
         logger.error(f"   ❌ Failed to copy position: {detail or 'no detail'}")
@@ -521,21 +595,10 @@ async def copy_existing_position_snapshot(
     record["size"] = float(your_size)
     record["notional"] = your_position_value
     record["order_id"] = str(result)
-    # Arm the guard before anything else can fail: the order is out, so the
-    # next /copyloss (or a restart) must know about it even if the venue has
-    # not reported the position yet.
-    copy_ledger.record(
-        pos.symbol,
-        pos.side.value.upper(),
-        your_position_value,
-        record["order_id"],
-        simulated=settings.simulated_trading,
-    )
-
     if settings.simulated_trading:
         simulated_positions[pos.symbol] = {
             'size': your_size if pos.side == PositionSide.LONG else -your_size,
-            'entry_price': pos.entry_price,
+            'entry_price': reference_price,
             'side': pos.side.value.upper(),
             'leverage': your_leverage,
             'value': your_position_value,
@@ -2719,6 +2782,7 @@ async def get_status() -> str:
 📊 <b>已复制成交：</b>{trades_copied_count}
 {copy_activity_text()}
 {take_profit_status_text(balance)}
+{target_loss_copy_status_text()}
 📍 <b>持仓数：</b>{len(simulated_positions) if settings.simulated_trading else (len(follower_state.positions) if follower_state else 0)}
 
 <b>自己的持仓</b>
@@ -3842,6 +3906,87 @@ async def check_target_fund_flow_once() -> None:
     target_flow_reported_flows.append((time.time(), flow.net_flow))
 
 
+def target_loss_copy_status_text() -> str:
+    cfg = settings.risk_management
+    if not cfg.target_loss_copy_enabled or cfg.target_loss_copy_equity_pct <= 0:
+        return "📉 <b>目标单仓亏损追单：</b>已关闭"
+    return (
+        f"📉 <b>目标单仓亏损追单：</b>已开启｜浮亏 ≥ 目标净值 "
+        f"{cfg.target_loss_copy_equity_pct:g}%｜每 {cfg.position_take_profit_poll_seconds} 秒检查"
+    )
+
+
+async def check_target_loss_copy_once() -> None:
+    """Copy missing target positions once per continuous loss episode."""
+    cfg = settings.risk_management
+    if (not cfg.target_loss_copy_enabled or cfg.target_loss_copy_equity_pct <= 0
+            or not client or not executor or is_stopped or is_paused or wallet_unfunded):
+        return
+    if copy_existing_lock.locked():
+        return
+    target = settings.target_wallet.lower()
+    # Never use the event-driven monitor snapshot for a price-sensitive trigger.
+    state = await client.get_user_state(target)
+    equity = await client.get_portfolio_account_value(target)
+    follower_equity = await get_follower_balance()
+    if (state is None or equity is None or not math.isfinite(equity) or equity <= 0
+            or follower_equity is None or not math.isfinite(follower_equity)
+            or follower_equity <= 0 or settings.target_wallet.lower() != target):
+        return
+    hits = target_loss_hits(state.positions, equity, cfg.target_loss_copy_equity_pct)
+    key_for = lambda pos: f"{pos.symbol}|{pos.side.value}"
+    active = {key_for(pos) for pos in hits}
+
+    async with copy_existing_lock:
+        if is_stopped or is_paused or settings.target_wallet.lower() != target:
+            return
+        # If state cannot be read or saved, do not submit an order.
+        saved = load_loss_copy_state()
+        previous = set(saved.get(target, []))
+
+        def persist(keys: set[str]) -> None:
+            saved[target] = sorted(keys)
+            save_loss_copy_state(saved)
+
+        consumed = previous & active
+        if consumed != previous:
+            persist(consumed)
+        for pos in hits:
+            key = key_for(pos)
+            if key in consumed or not math.isfinite(pos.current_price) or pos.current_price == 0:
+                continue
+
+            def mark_attempt() -> None:
+                updated = consumed | {key}
+                persist(updated)
+                consumed.add(key)
+
+            record = await copy_existing_position_snapshot(
+                pos, follower_equity / equity, 1, 1,
+                automatic_target=target, before_order=mark_attempt,
+            )
+            # A held position or recent copy already satisfies this episode.
+            if record.get("block_code") in {"held", "recent"} and key not in consumed:
+                mark_attempt()
+            if record["ok"] or record.get("order_attempted"):
+                message = (
+                    f"📉 <b>目标单仓亏损追单</b>\n"
+                    f"{html.escape(pos.symbol)} {pos.side.value.upper()}｜"
+                    f"目标浮亏 ${pos.unrealized_pnl:,.2f}，目标净值 ${equity:,.2f}"
+                    f"（阈值 {cfg.target_loss_copy_equity_pct:g}%）\n"
+                    f"{'✅ 已提交复制' if record['ok'] else '⚠️ 下单结果需核对'}｜"
+                    f"{html.escape(str(record.get('reason') or record.get('order_id') or ''))}"
+                )
+                logger.info(message.replace("<b>", "").replace("</b>", ""))
+                if notifier:
+                    try:
+                        await notifier.send_message(message)
+                    except Exception as exc:
+                        logger.error(f"Target loss copy notification failed: {exc}")
+            elif not record.get("blocked"):
+                logger.warning(f"Target loss copy skipped for {pos.symbol}: {record['reason']}")
+
+
 # --------------------------------------------------------------- 单仓止盈
 # A per-symbol timestamp: after an attempt (success or failure) the same symbol
 # is left alone for the retry window, so a venue that keeps rejecting cannot be
@@ -4072,7 +4217,7 @@ async def poll_target_fund_flow():
 
 
 async def poll_position_take_profit():
-    """Check the take-profit rule on a timer.
+    """Check follower take-profit and target loss-copy on one timer.
 
     Always runs, even when the rule starts disabled: /risk turns it on at
     runtime, and a loop that was never started could not react to that without
@@ -4095,6 +4240,12 @@ async def poll_position_take_profit():
             raise
         except Exception as exc:
             logger.error(f"Position take-profit check failed: {exc}")
+        try:
+            await check_target_loss_copy_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(f"Target loss copy check failed: {exc}")
 
 
 # A follower holding twice (or half) its equity share of a target position is
@@ -4411,7 +4562,8 @@ async def send_hourly_report_once() -> bool:
         copy_status=copying_status(),
         position_audit=position_audit,
         copy_activity=copy_activity_text(),
-        take_profit_status=take_profit_status_text(account_balance),
+        take_profit_status=(take_profit_status_text(account_balance) + "\n" +
+                            target_loss_copy_status_text()),
     )
     return True
 
